@@ -1,0 +1,10 @@
+node_modules/
+dist/
+data/
+.build-cache/
+.build-stage/
+assets/AppIcon.iconset/
+shot.png
+*.log
+.DS_Store
+.agents/mcp_config.json

@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "zhixuan-alpha": {
+      "command": "node",
+      "args": [
+        "/path/to/zhixuan-alpha/integrations/antigravity/mcp-server.js"
+      ],
+      "env": {
+        "ZHI_XUAN_HOME": "/path/to/ZhiXuanAlpha"
+      }
+    }
+  }
+}

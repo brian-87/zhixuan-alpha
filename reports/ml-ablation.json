@@ -1,0 +1,250 @@
+{
+  "configs": [
+    {
+      "features": "expanded35",
+      "featureCount": 35,
+      "label": "industry_neutral",
+      "model": "lightgbm",
+      "valid": {
+        "rankIC": 0.0793,
+        "icir": 0.432,
+        "top20MeanExcess": 4.8358,
+        "top20WinRate": 98.33,
+        "dateCount": 60
+      },
+      "test": {
+        "rankIC": 0.0504,
+        "icir": 0.295,
+        "top20MeanExcess": 1.7991,
+        "top20WinRate": 67.37,
+        "dateCount": 334
+      }
+    },
+    {
+      "features": "base15",
+      "featureCount": 15,
+      "label": "industry_neutral",
+      "model": "lightgbm",
+      "valid": {
+        "rankIC": 0.1001,
+        "icir": 0.541,
+        "top20MeanExcess": 4.4574,
+        "top20WinRate": 88.33,
+        "dateCount": 60
+      },
+      "test": {
+        "rankIC": 0.0543,
+        "icir": 0.329,
+        "top20MeanExcess": 1.8904,
+        "top20WinRate": 68.26,
+        "dateCount": 334
+      }
+    },
+    {
+      "features": "expanded35",
+      "featureCount": 35,
+      "label": "industry_neutral",
+      "model": "ensemble",
+      "valid": {
+        "rankIC": 0.1009,
+        "icir": 0.553,
+        "top20MeanExcess": 3.7487,
+        "top20WinRate": 85.0,
+        "dateCount": 60
+      },
+      "test": {
+        "rankIC": 0.0605,
+        "icir": 0.347,
+        "top20MeanExcess": 1.7495,
+        "top20WinRate": 64.37,
+        "dateCount": 334
+      }
+    },
+    {
+      "features": "base15",
+      "featureCount": 15,
+      "label": "industry_neutral",
+      "model": "ensemble",
+      "valid": {
+        "rankIC": 0.1255,
+        "icir": 0.718,
+        "top20MeanExcess": 3.7401,
+        "top20WinRate": 85.0,
+        "dateCount": 60
+      },
+      "test": {
+        "rankIC": 0.0566,
+        "icir": 0.339,
+        "top20MeanExcess": 1.6752,
+        "top20WinRate": 63.47,
+        "dateCount": 334
+      }
+    },
+    {
+      "features": "expanded35",
+      "featureCount": 35,
+      "label": "raw",
+      "model": "lightgbm",
+      "valid": {
+        "rankIC": 0.1159,
+        "icir": 0.826,
+        "top20MeanExcess": 3.5757,
+        "top20WinRate": 86.67,
+        "dateCount": 60
+      },
+      "test": {
+        "rankIC": 0.0198,
+        "icir": 0.116,
+        "top20MeanExcess": 1.2751,
+        "top20WinRate": 62.57,
+        "dateCount": 334
+      }
+    },
+    {
+      "features": "base15",
+      "featureCount": 15,
+      "label": "raw",
+      "model": "lightgbm",
+      "valid": {
+        "rankIC": 0.1497,
+        "icir": 1.06,
+        "top20MeanExcess": 3.4668,
+        "top20WinRate": 85.0,
+        "dateCount": 60
+      },
+      "test": {
+        "rankIC": 0.0321,
+        "icir": 0.174,
+        "top20MeanExcess": 1.287,
+        "top20WinRate": 61.98,
+        "dateCount": 334
+      }
+    },
+    {
+      "features": "base15",
+      "featureCount": 15,
+      "label": "raw",
+      "model": "ensemble",
+      "valid": {
+        "rankIC": 0.1725,
+        "icir": 1.262,
+        "top20MeanExcess": 2.9727,
+        "top20WinRate": 81.67,
+        "dateCount": 60
+      },
+      "test": {
+        "rankIC": 0.0502,
+        "icir": 0.266,
+        "top20MeanExcess": 1.4059,
+        "top20WinRate": 62.57,
+        "dateCount": 334
+      }
+    },
+    {
+      "features": "expanded35",
+      "featureCount": 35,
+      "label": "industry_neutral",
+      "model": "ridge",
+      "valid": {
+        "rankIC": 0.1044,
+        "icir": 0.653,
+        "top20MeanExcess": 2.8211,
+        "top20WinRate": 75.0,
+        "dateCount": 60
+      },
+      "test": {
+        "rankIC": 0.0603,
+        "icir": 0.36,
+        "top20MeanExcess": 1.7225,
+        "top20WinRate": 65.87,
+        "dateCount": 334
+      }
+    },
+    {
+      "features": "base15",
+      "featureCount": 15,
+      "label": "industry_neutral",
+      "model": "ridge",
+      "valid": {
+        "rankIC": 0.1273,
+        "icir": 0.871,
+        "top20MeanExcess": 2.6927,
+        "top20WinRate": 80.0,
+        "dateCount": 60
+      },
+      "test": {
+        "rankIC": 0.0496,
+        "icir": 0.314,
+        "top20MeanExcess": 1.2434,
+        "top20WinRate": 60.18,
+        "dateCount": 334
+      }
+    },
+    {
+      "features": "expanded35",
+      "featureCount": 35,
+      "label": "raw",
+      "model": "ensemble",
+      "valid": {
+        "rankIC": 0.1156,
+        "icir": 0.7,
+        "top20MeanExcess": 2.5432,
+        "top20WinRate": 76.67,
+        "dateCount": 60
+      },
+      "test": {
+        "rankIC": 0.032,
+        "icir": 0.167,
+        "top20MeanExcess": 0.9879,
+        "top20WinRate": 60.78,
+        "dateCount": 334
+      }
+    },
+    {
+      "features": "base15",
+      "featureCount": 15,
+      "label": "raw",
+      "model": "ridge",
+      "valid": {
+        "rankIC": 0.1559,
+        "icir": 1.202,
+        "top20MeanExcess": 2.4306,
+        "top20WinRate": 86.67,
+        "dateCount": 60
+      },
+      "test": {
+        "rankIC": 0.0594,
+        "icir": 0.307,
+        "top20MeanExcess": 1.7101,
+        "top20WinRate": 60.48,
+        "dateCount": 334
+      }
+    },
+    {
+      "features": "expanded35",
+      "featureCount": 35,
+      "label": "raw",
+      "model": "ridge",
+      "valid": {
+        "rankIC": 0.0998,
+        "icir": 0.581,
+        "top20MeanExcess": 1.8984,
+        "top20WinRate": 66.67,
+        "dateCount": 60
+      },
+      "test": {
+        "rankIC": 0.039,
+        "icir": 0.196,
+        "top20MeanExcess": 0.8692,
+        "top20WinRate": 56.59,
+        "dateCount": 334
+      }
+    }
+  ],
+  "data": {
+    "trainSamples": 180004,
+    "validSamples": 43487,
+    "testSamples": 250240,
+    "featureCountExpanded": 35
+  }
+}

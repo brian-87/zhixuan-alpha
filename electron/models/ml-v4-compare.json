@@ -1,0 +1,24 @@
+[
+  {
+    "label": "raw",
+    "metrics": {
+      "rankIC": 0.0213,
+      "icir": 0.13,
+      "top20MeanExcess": 1.8375,
+      "top20WinRate": 66.77,
+      "dateCount": 334
+    },
+    "file": "ml-v4-raw.json"
+  },
+  {
+    "label": "industry_neutral",
+    "metrics": {
+      "rankIC": 0.0405,
+      "icir": 0.243,
+      "top20MeanExcess": 2.0645,
+      "top20WinRate": 63.47,
+      "dateCount": 334
+    },
+    "file": "ml-v4-ind.json"
+  }
+]
