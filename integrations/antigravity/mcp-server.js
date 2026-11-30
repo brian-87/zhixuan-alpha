@@ -24,6 +24,8 @@ const { TechnicalStrategy, prepare, rawAt } = require(path.join(ROOT, 'electron/
 const { MlStrategy } = require(path.join(ROOT, 'electron/lib/strategies/ml'));
 const { NewsService } = require(path.join(ROOT, 'electron/lib/news'));
 const { NlpStrategy } = require(path.join(ROOT, 'electron/lib/strategies/nlp'));
+const { ResonanceStrategy } = require(path.join(ROOT, 'electron/lib/strategies/resonance'));
+const { SignalTracker } = require(path.join(ROOT, 'electron/lib/strategies/tracker'));
 
 const SERVER_NAME = 'zhixuan-alpha';
 const SERVER_VERSION = '1.0.0';
@@ -45,7 +47,9 @@ function getServices() {
   const ml = new MlStrategy(history, technical);
   const news = new NewsService(store, {});
   const nlp = new NlpStrategy(market, news);
-  services = { dir, store, market, history, technical, ml, news, nlp };
+  const resonance = new ResonanceStrategy(technical, ml, nlp);
+  const tracker = new SignalTracker(store, history, market);
+  services = { dir, store, market, history, technical, ml, news, nlp, resonance, tracker };
   return services;
 }
 
@@ -85,6 +89,12 @@ function slimPick(item) {
     sentiment: item.sentiment,
     materiality: item.materiality,
     prediction: item.prediction,
+    tier: item.tier,
+    tierLabel: item.tierLabel,
+    riskFlag: item.riskFlag,
+    categories: item.categories,
+    vetoReasons: item.vetoReasons ? item.vetoReasons.slice(0, 2) : undefined,
+    sources: item.sources,
     tags: item.tags,
     reason: item.reason,
     evidence: item.evidence ? item.evidence.slice(0, 2) : undefined,
@@ -111,7 +121,7 @@ async function toolHistoryStatus() {
 }
 
 async function toolSignals(args = {}) {
-  const { technical, ml, nlp } = getServices();
+  const { technical, ml, nlp, resonance } = getServices();
   const strategy = String(args.strategy || 'technical');
   const limit = num(args.limit, 10, 1, 50);
   if (strategy === 'technical') {
@@ -125,12 +135,14 @@ async function toolSignals(args = {}) {
     };
   }
   if (strategy === 'ml') {
-    const result = await ml.latest(limit);
+    const maxPerIndustry = args.maxPerIndustry === undefined ? 3 : num(args.maxPerIndustry, 3, 0, 20);
+    const result = await ml.latest(limit, { maxPerIndustry });
     return {
       strategy,
       asOf: result.asOf,
       universe: result.universe,
       candidateCount: result.candidateCount,
+      riskControl: result.riskControl,
       model: result.model,
       picks: result.picks.slice(0, limit).map(slimPick)
     };
@@ -142,11 +154,25 @@ async function toolSignals(args = {}) {
       asOf: result.asOf,
       universe: result.universe,
       cached: result.cached,
+      riskCount: result.riskCount,
       historyDays: result.historyDays,
       picks: result.picks.slice(0, limit).map(slimPick)
     };
   }
-  throw new Error('strategy must be technical, ml or nlp');
+  if (strategy === 'resonance') {
+    const maxPerIndustry = args.maxPerIndustry === undefined ? 3 : num(args.maxPerIndustry, 3, 0, 20);
+    const result = await resonance.latest({ limit, maxPerIndustry });
+    return {
+      strategy,
+      asOf: result.asOf,
+      universe: result.universe,
+      candidateCount: result.candidateCount,
+      summary: result.summary,
+      picks: result.picks.slice(0, limit).map(slimPick),
+      vetoed: (result.vetoed || []).slice(0, 10).map(slimPick)
+    };
+  }
+  throw new Error('strategy must be technical, ml, nlp or resonance');
 }
 
 async function toolMarketOverview() {
@@ -242,6 +268,11 @@ async function toolBacktest(args = {}) {
   const rebalanceDays = num(args.rebalanceDays, 10, 5, 20);
   const topN = num(args.topN, 20, 10, 50);
   const options = { rebalanceDays, topN, costPct: 0.15 };
+  if (strategy === 'ml') {
+    if (args.maxPerIndustry !== undefined) options.maxPerIndustry = num(args.maxPerIndustry, 3, 0, 20);
+    if (args.regimeScale !== undefined) options.regimeScale = Boolean(args.regimeScale);
+    if (args.riskControl !== undefined) options.riskControl = Boolean(args.riskControl);
+  }
   const result = strategy === 'technical'
     ? await technical.backtest(options)
     : strategy === 'ml'
@@ -250,10 +281,48 @@ async function toolBacktest(args = {}) {
   if (!result) throw new Error('strategy must be technical or ml');
   return {
     strategy,
+    config: result.config,
     startDate: result.startDate,
     endDate: result.endDate,
     metrics: result.metrics,
+    baseline: result.baseline || null,
     warnings: result.warnings
+  };
+}
+
+async function toolSignalTracker(args = {}) {
+  const { tracker } = getServices();
+  const strategy = String(args.strategy || 'all');
+  const limit = num(args.limit, 15, 1, 60);
+  const result = await tracker.evaluate({ strategy, limit });
+  return {
+    asOf: result.asOf,
+    latestHistoryDate: result.latestHistoryDate,
+    liveDate: result.liveDate,
+    totalSnapshots: result.totalSnapshots,
+    totalDates: result.totalDates,
+    summaryByStrategy: result.summaryByStrategy,
+    snapshots: result.snapshots.map((snap) => ({
+      date: snap.date,
+      entryDate: snap.entryDate,
+      strategy: snap.strategy,
+      strategyLabel: snap.strategyLabel,
+      pickCount: snap.pickCount,
+      status: snap.status,
+      holdingDays: snap.holdingDays,
+      t5: snap.t5,
+      t10: snap.t10,
+      t20: snap.t20,
+      latest: snap.latest,
+      topPicks: snap.picks.slice(0, 5).map((p) => ({
+        code: p.code,
+        name: p.name,
+        rank: p.rank,
+        latest: p.latest,
+        t5: p.t5,
+        t10: p.t10
+      }))
+    }))
   };
 }
 
@@ -299,12 +368,13 @@ const TOOLS = [
   },
   {
     name: 'zx_signals',
-    description: 'Get current 智选 Alpha stock picks for one strategy: technical (量价技术), ml (LightGBM) or nlp (公告/资讯舆情). Read-only; does not trigger a network scan.',
+    description: 'Get current 智选 Alpha stock picks for one strategy: resonance (三策共振+负面过滤), technical (量价技术), ml (LightGBM 含行业分散风控) or nlp (公告/资讯舆情). Read-only; does not trigger a network scan.',
     inputSchema: {
       type: 'object',
       properties: {
-        strategy: { type: 'string', enum: ['technical', 'ml', 'nlp'], default: 'technical' },
+        strategy: { type: 'string', enum: ['resonance', 'technical', 'ml', 'nlp'], default: 'technical' },
         limit: { type: 'integer', minimum: 1, maximum: 50, default: 10 },
+        maxPerIndustry: { type: 'integer', minimum: 0, maximum: 20, default: 3, description: 'ML/resonance only: max picks per industry (0 disables cap).' },
         universeSize: { type: 'integer', minimum: 20, maximum: 200, default: 120, description: 'NLP only: number of stocks to read from cache.' }
       },
       additionalProperties: false
@@ -336,13 +406,29 @@ const TOOLS = [
   },
   {
     name: 'zx_backtest',
-    description: 'Run a strategy backtest with the same T+1 / cost / limit-up assumptions as the app. Can take a few seconds.',
+    description: 'Run a strategy backtest with the same T+1 / cost / limit-up assumptions as the app. ML includes industry-cap & regime exposure risk controls with baseline comparison.',
     inputSchema: {
       type: 'object',
       properties: {
         strategy: { type: 'string', enum: ['technical', 'ml'], default: 'ml' },
         rebalanceDays: { type: 'integer', minimum: 5, maximum: 20, default: 10 },
-        topN: { type: 'integer', minimum: 10, maximum: 50, default: 20 }
+        topN: { type: 'integer', minimum: 10, maximum: 50, default: 20 },
+        riskControl: { type: 'boolean', default: true, description: 'ML only: enable industry cap & regime exposure control.' },
+        maxPerIndustry: { type: 'integer', minimum: 0, maximum: 20, description: 'ML only: max stocks per industry (default 3).' },
+        regimeScale: { type: 'boolean', description: 'ML only: scale exposure by CSI 500 trend/volatility.' }
+      },
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: true }
+  },
+  {
+    name: 'zx_signal_tracker',
+    description: 'Read archived real historical strategy signal snapshots and evaluate T+5 / T+10 / T+20 and latest forward performance vs CSI 500.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        strategy: { type: 'string', enum: ['all', 'resonance', 'technical', 'ml', 'nlp'], default: 'all' },
+        limit: { type: 'integer', minimum: 1, maximum: 60, default: 15 }
       },
       additionalProperties: false
     },
@@ -384,6 +470,7 @@ const HANDLERS = {
   zx_stock: toolStock,
   zx_watchlist: toolWatchlist,
   zx_backtest: toolBacktest,
+  zx_signal_tracker: toolSignalTracker,
   zx_news: toolNews,
   zx_nlp_scan: toolNlpScan
 };

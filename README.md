@@ -1,6 +1,6 @@
-# 智选 Alpha · Windows 版
+# 智选 Alpha · macOS / Windows 桌面版
 
-把 A 股全市场扫描、六因子 AI 评分、个股技术研判、交易计划与可选的大模型深度分析，做成一个适合 Windows 11 的本地桌面应用。
+把 A 股全市场扫描、六因子 AI 评分、个股技术研判、交易计划与可选的大模型深度分析，做成一个支持 macOS（Apple Silicon / Intel）与 Windows 11 的本地量化研究桌面应用。
 
 ![市场概览](assets/screenshot-dashboard.png)
 
@@ -43,6 +43,28 @@ Windows 11 首次运行若提示「Windows 已保护你的电脑」：
 ```
 dist/ZhiXuanAlpha-win32-x64/ZhiXuanAlpha.exe
 ```
+
+## macOS 适配与构建
+
+- **原生窗口与体验**：`hiddenInset` 无边框毛玻璃标题栏（`vibrancy: under-window`）、全屏自动收起红绿灯预留空间、原生深色模式、Dock 图标、关于面板与中文顶部菜单栏（含 `⌘,` 设置、`⌘K` 搜索、`⌘R` 刷新、`⌘1`–`⌘5` 视图切换）。
+- **小屏自适应**：自动按 MacBook 屏幕可用工作区限制默认窗口尺寸，避免 13"/14" 屏幕溢出。
+- **APFS 大小写兼容**：行情缓存独立存放于 `~/Library/Application Support/ZhiXuanAlpha/market-cache`，避开 Chromium 的 `Cache/` 目录。
+- **本地构建 `.app` + `.dmg`**：
+
+```bash
+npm run pack:mac        # 自动匹配当前 Mac 架构（arm64 / x64）
+npm run pack:mac:arm64  # Apple Silicon
+npm run pack:mac:x64    # Intel Mac
+```
+
+构建产物：
+
+```text
+dist/智选 Alpha.app               原生 macOS 应用（已 ad-hoc 签名）
+dist/ZhiXuanAlpha-macOS-arm64.dmg 拖拽安装镜像（含 Applications 快捷方式）
+```
+
+> 首次打开若 macOS 提示「无法验证开发者」，可在「系统设置 → 隐私与安全性」点击「仍要打开」，或右键 `.app` 选择「打开」。
 
 ## Windows 适配点
 

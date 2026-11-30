@@ -10,6 +10,8 @@ const { TechnicalStrategy } = require('./lib/strategies/technical');
 const { MlStrategy } = require('./lib/strategies/ml');
 const { NewsService } = require('./lib/news');
 const { NlpStrategy } = require('./lib/strategies/nlp');
+const { ResonanceStrategy } = require('./lib/strategies/resonance');
+const { SignalTracker } = require('./lib/strategies/tracker');
 const engine = require('./lib/engine');
 
 app.setName('ZhiXuanAlpha');
@@ -51,6 +53,8 @@ let technicalStrategy = null;
 let mlStrategy = null;
 let newsService = null;
 let nlpStrategy = null;
+let resonanceStrategy = null;
+let signalTracker = null;
 
 const state = {
   overview: null,
@@ -325,16 +329,16 @@ function createWindow() {
   const workArea = screen.getPrimaryDisplay().workAreaSize;
   const defaultWidth = IS_WIN
     ? Math.max(1180, Math.min(1512, workArea.width - 60))
-    : 1512;
+    : Math.max(1100, Math.min(1512, workArea.width - 40));
   const defaultHeight = IS_WIN
     ? Math.max(740, Math.min(952, workArea.height - 80))
-    : 952;
+    : Math.max(700, Math.min(952, workArea.height - 40));
 
   const windowOptions = {
     width: Number.isFinite(WIN_WIDTH) ? WIN_WIDTH : defaultWidth,
     height: Number.isFinite(WIN_HEIGHT) ? WIN_HEIGHT : defaultHeight,
-    minWidth: 1180,
-    minHeight: IS_WIN ? 720 : 760,
+    minWidth: IS_MAC ? 1080 : 1180,
+    minHeight: IS_MAC ? 700 : (IS_WIN ? 720 : 760),
     backgroundColor: '#0a0e16',
     title: '智选 Alpha',
     show: false,
@@ -351,6 +355,8 @@ function createWindow() {
   if (IS_MAC) {
     windowOptions.titleBarStyle = 'hiddenInset';
     windowOptions.trafficLightPosition = { x: 18, y: 20 };
+    windowOptions.vibrancy = 'under-window';
+    windowOptions.visualEffectState = 'active';
   } else if (IS_WIN) {
     // Windows 11：隐藏系统标题栏，但保留原生最小化 / 最大化 / 关闭按钮。
     windowOptions.titleBarStyle = 'hidden';
@@ -369,6 +375,15 @@ function createWindow() {
     mainWindow.show();
     if (SCREENSHOT) mainWindow.focus();
   });
+
+  if (IS_MAC) {
+    mainWindow.on('enter-full-screen', () => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('window:fullscreen', true);
+    });
+    mainWindow.on('leave-full-screen', () => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('window:fullscreen', false);
+    });
+  }
 
   if (IS_WIN && isDev) {
     mainWindow.webContents.on('before-input-event', (event, input) => {
@@ -554,6 +569,12 @@ async function runSelfTest() {
   setTimeout(() => app.quit(), 600);
 }
 
+function sendMenuCommand(command) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('app:menu-command', command);
+  }
+}
+
 function makeMenu() {
   // Windows 使用原生标题栏按钮 + 页面内导航，不需要额外的系统菜单栏。
   if (IS_WIN) {
@@ -566,7 +587,11 @@ function makeMenu() {
       submenu: [
         { role: 'about', label: '关于智选 Alpha' },
         { type: 'separator' },
-        { role: 'hide', label: '隐藏' },
+        { label: '设置与模型…', accelerator: 'CmdOrCtrl+,', click: () => sendMenuCommand('open-settings') },
+        { type: 'separator' },
+        { role: 'services', label: '服务' },
+        { type: 'separator' },
+        { role: 'hide', label: '隐藏智选 Alpha' },
         { role: 'hideOthers', label: '隐藏其他' },
         { role: 'unhide', label: '显示全部' },
         { type: 'separator' },
@@ -586,16 +611,29 @@ function makeMenu() {
       ]
     },
     {
+      label: '导航',
+      submenu: [
+        { label: '搜索代码 / 名称', accelerator: 'CmdOrCtrl+K', click: () => sendMenuCommand('focus-search') },
+        { label: '刷新当前页面', accelerator: 'CmdOrCtrl+R', click: () => sendMenuCommand('refresh') },
+        { type: 'separator' },
+        { label: '市场概览', accelerator: 'CmdOrCtrl+3', click: () => sendMenuCommand('route:#/dashboard') },
+        { label: 'AI 选股', accelerator: 'CmdOrCtrl+1', click: () => sendMenuCommand('route:#/screener') },
+        { label: '我的自选', accelerator: 'CmdOrCtrl+2', click: () => sendMenuCommand('route:#/watchlist') },
+        { label: '策略中心 · 共振合成', accelerator: 'CmdOrCtrl+4', click: () => sendMenuCommand('route:#/strategies/resonance') },
+        { label: '策略中心 · 信号跟踪', accelerator: 'CmdOrCtrl+5', click: () => sendMenuCommand('route:#/strategies/tracker') }
+      ]
+    },
+    {
       label: '显示',
       submenu: [
-        { role: 'reload', label: '重新加载' },
-        ...(isDev ? [{ role: 'toggleDevTools', label: '开发者工具' }] : []),
+        { role: 'forceReload', label: '强制重新加载窗口', accelerator: 'CmdOrCtrl+Shift+R' },
+        ...(isDev ? [{ role: 'toggleDevTools', label: '开发者工具', accelerator: 'Alt+Command+I' }] : []),
         { type: 'separator' },
         { role: 'resetZoom', label: '实际大小' },
         { role: 'zoomIn', label: '放大' },
         { role: 'zoomOut', label: '缩小' },
         { type: 'separator' },
-        { role: 'togglefullscreen', label: '全屏' }
+        { role: 'togglefullscreen', label: '进入/退出全屏' }
       ]
     },
     {
@@ -648,15 +686,42 @@ function registerIpc() {
     return { started: true, status: historyService.status() };
   });
 
-  ipcMain.handle('strategy:technical', async () => technicalStrategy.latest(20));
+  ipcMain.handle('strategy:technical', async () => {
+    const res = await technicalStrategy.latest(20);
+    try { signalTracker.recordSnapshot('technical', res); } catch {}
+    return res;
+  });
 
   ipcMain.handle('strategy:technical-backtest', async (_event, options = {}) => technicalStrategy.backtest(options));
 
-  ipcMain.handle('strategy:ml', async () => mlStrategy.latest(20));
+  ipcMain.handle('strategy:ml', async (_event, options = {}) => {
+    const res = await mlStrategy.latest(20, options || {});
+    try { signalTracker.recordSnapshot('ml', res); } catch {}
+    return res;
+  });
 
   ipcMain.handle('strategy:ml-backtest', async (_event, options = {}) => mlStrategy.backtest(options));
 
-  ipcMain.handle('strategy:nlp', async () => nlpStrategy.latest({ universeSize: 120, limit: 20 }));
+  ipcMain.handle('strategy:nlp', async () => {
+    const res = await nlpStrategy.latest({ universeSize: 120, limit: 20 });
+    try { if (res.picks && res.picks.length) signalTracker.recordSnapshot('nlp', res); } catch {}
+    return res;
+  });
+
+  ipcMain.handle('strategy:resonance', async (_event, options = {}) => {
+    const res = await resonanceStrategy.latest(options || {});
+    try { signalTracker.recordSnapshot('resonance', res); } catch {}
+    return res;
+  });
+
+  ipcMain.handle('strategy:tracker', async (_event, options = {}) => signalTracker.evaluate(options || {}));
+
+  ipcMain.handle('strategy:tracker-capture', async () => signalTracker.captureAll({
+    technical: technicalStrategy,
+    ml: mlStrategy,
+    nlp: nlpStrategy,
+    resonance: resonanceStrategy
+  }));
 
   ipcMain.handle('strategy:nlp-scan', async () => {
     if (newsService.scanning) return { started: false };
@@ -813,6 +878,8 @@ function forwardProgress() {
     }
   });
   nlpStrategy = new NlpStrategy(market, newsService);
+  resonanceStrategy = new ResonanceStrategy(technicalStrategy, mlStrategy, nlpStrategy);
+  signalTracker = new SignalTracker(store, historyService, market);
 }
 
 const gotLock = app.requestSingleInstanceLock();
@@ -827,7 +894,18 @@ if (!gotLock) {
   });
 
   app.whenReady().then(() => {
-    if (IS_WIN) nativeTheme.themeSource = 'dark';
+    nativeTheme.themeSource = 'dark';
+    if (IS_MAC) {
+      app.setAboutPanelOptions({
+        applicationName: '智选 Alpha',
+        applicationVersion: app.getVersion(),
+        copyright: '仅供量化研究与学习，不构成投资建议'
+      });
+      if (isDev && app.dock) {
+        const dockIcon = path.join(__dirname, '..', 'assets', 'AppIcon-1024.png');
+        if (fs.existsSync(dockIcon)) app.dock.setIcon(dockIcon);
+      }
+    }
     store = new JsonStore(app.getPath('userData'));
     forwardProgress();
     makeMenu();

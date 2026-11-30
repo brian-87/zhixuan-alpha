@@ -8,7 +8,9 @@ class JsonStore {
     this.dir = dir;
     this.settingsFile = path.join(dir, 'settings.json');
     this.watchlistFile = path.join(dir, 'watchlist.json');
-    this.cacheDir = path.join(dir, 'cache');
+    // 使用独立目录 market-cache，避免在 macOS/Windows 不区分大小写文件系统上与 Chromium 的 Cache/ 冲突。
+    this.cacheDir = path.join(dir, 'market-cache');
+    this.legacyCacheDir = path.join(dir, 'cache');
     fs.mkdirSync(this.cacheDir, { recursive: true });
   }
 
@@ -80,7 +82,11 @@ class JsonStore {
     try {
       return JSON.parse(fs.readFileSync(this.cachePath(name), 'utf8'));
     } catch {
-      return null;
+      try {
+        return JSON.parse(fs.readFileSync(path.join(this.legacyCacheDir, name), 'utf8'));
+      } catch {
+        return null;
+      }
     }
   }
 

@@ -2,7 +2,7 @@
   "name": "zhixuan-alpha",
   "productName": "智选 Alpha",
   "version": "1.0.0",
-  "description": "AI 驱动的 A 股智能选股桌面应用 · Windows 版",
+  "description": "AI 驱动的 A 股智能选股桌面应用 · macOS / Windows 版",
   "main": "electron/main.js",
   "author": "Zhixuan Alpha",
   "license": "UNLICENSED",
@@ -11,6 +11,9 @@
     "start": "electron .",
     "shot": "electron . --screenshot=shot.png",
     "probe": "node scripts/probe.js",
+    "pack:mac": "bash scripts/package-macos.sh",
+    "pack:mac:arm64": "bash scripts/package-macos.sh arm64",
+    "pack:mac:x64": "bash scripts/package-macos.sh x64",
     "pack:win": "node scripts/package-windows.js",
     "pack:win:arm64": "node scripts/package-windows.js arm64"
   },

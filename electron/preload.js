@@ -17,9 +17,12 @@ contextBridge.exposeInMainWorld('stockAPI', {
   syncHistory: () => ipcRenderer.invoke('history:sync'),
   technical: () => ipcRenderer.invoke('strategy:technical'),
   technicalBacktest: (options) => ipcRenderer.invoke('strategy:technical-backtest', options || {}),
-  ml: () => ipcRenderer.invoke('strategy:ml'),
+  ml: (options) => ipcRenderer.invoke('strategy:ml', options || {}),
   mlBacktest: (options) => ipcRenderer.invoke('strategy:ml-backtest', options || {}),
   nlp: () => ipcRenderer.invoke('strategy:nlp'),
+  resonance: (options) => ipcRenderer.invoke('strategy:resonance', options || {}),
+  tracker: (options) => ipcRenderer.invoke('strategy:tracker', options || {}),
+  captureTracker: () => ipcRenderer.invoke('strategy:tracker-capture'),
   scanNlp: () => ipcRenderer.invoke('strategy:nlp-scan'),
   nlpLlm: () => ipcRenderer.invoke('strategy:nlp-llm'),
   onNlpProgress: (callback) => {
@@ -36,5 +39,15 @@ contextBridge.exposeInMainWorld('stockAPI', {
     const listener = (_event, payload) => callback(payload);
     ipcRenderer.on('scan:progress', listener);
     return () => ipcRenderer.removeListener('scan:progress', listener);
+  },
+  onFullscreenChange: (callback) => {
+    const listener = (_event, isFull) => callback(Boolean(isFull));
+    ipcRenderer.on('window:fullscreen', listener);
+    return () => ipcRenderer.removeListener('window:fullscreen', listener);
+  },
+  onMenuCommand: (callback) => {
+    const listener = (_event, command) => callback(command);
+    ipcRenderer.on('app:menu-command', listener);
+    return () => ipcRenderer.removeListener('app:menu-command', listener);
   }
 });

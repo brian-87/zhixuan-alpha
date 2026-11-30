@@ -2,14 +2,16 @@ import { drawSpark, drawCandles, drawRadar, drawEquityCurve } from './charts.js'
 
 const API = window.stockAPI;
 
-// 在首屏渲染前标记 Windows，避免侧栏顶部出现 macOS 红绿灯预留空间。
+// 在首屏渲染前标记平台，避免侧栏顶部红绿灯预留空间闪动。
 const IS_WINDOWS = /Windows/i.test(navigator.userAgent);
+const IS_MAC = /Macintosh|Mac OS X/i.test(navigator.userAgent);
 if (IS_WINDOWS) document.documentElement.classList.add('platform-win');
+if (IS_MAC) document.documentElement.classList.add('platform-mac');
 
 const VIEW_META = {
   dashboard: { title: '市场概览', sub: 'A 股全市场 · AI 多因子雷达' },
   screener: { title: 'AI 选股', sub: '六因子模型 · 全市场扫描' },
-  strategies: { title: '策略中心', sub: '量价技术 · 机器学习 · NLP 舆情' },
+  strategies: { title: '策略中心', sub: '共振合成 · 量价技术 · 机器学习 · NLP 舆情 · 信号跟踪' },
   watchlist: { title: '我的自选', sub: '重点跟踪标的' },
   stock: { title: '个股研判', sub: 'AI 深度分析' }
 };
@@ -51,13 +53,23 @@ const state = {
     progress: null,
     ml: null,
     mlBacktest: null,
+    mlRiskControl: true,
     mlLoading: false,
     mlBacktestLoading: false,
     nlp: null,
     nlpLoading: false,
     nlpScanning: false,
     nlpProgress: null,
-    nlpLlmLoading: false
+    nlpLlmLoading: false,
+    resonance: null,
+    resonanceLoading: false,
+    resonanceError: '',
+    tracker: null,
+    trackerLoading: false,
+    trackerCapturing: false,
+    trackerError: '',
+    trackerFilter: 'all',
+    trackerExpandedId: null
   },
   modal: null
 };
@@ -179,11 +191,19 @@ function pageMeta() {
   }
   if (state.view === 'strategies') {
     const selected = state.strategy.selected || 'technical';
-    const titles = { technical: '量价技术策略', ml: '机器学习策略', nlp: 'NLP 舆情策略' };
+    const titles = {
+      resonance: '三策共振合成',
+      technical: '量价技术策略',
+      ml: '机器学习策略',
+      nlp: 'NLP 舆情策略',
+      tracker: '历史信号实盘跟踪'
+    };
     const subs = {
+      resonance: '量价 × ML × NLP 共振加权 · 负面公告一票否决 · 行业分散',
       technical: '动量 · 趋势 · 相对强度 · 量能 · 突破 · 风险',
-      ml: 'LightGBM 树模型 · 样本外 Top20 · 量价特征',
-      nlp: '公告 / 资讯 · 事件情感 · LLM 精评'
+      ml: 'LightGBM 树模型 · 行业分散上限 · 中证 500 择时控仓',
+      nlp: '公告 / 资讯 · 否定词与复合事件规则 · LLM 精评',
+      tracker: '每日真实快照归档 · T+5 / T+10 / T+20 实盘表现跟踪'
     };
     return { title: titles[selected] || '策略中心', sub: subs[selected] || '策略中心' };
   }
@@ -347,7 +367,7 @@ function parseHash() {
   if (parts[0] === 'stock' && parts[1]) return { view: 'stock', code: parts[1] };
   if (parts[0] === 'screener') return { view: 'screener' };
   if (parts[0] === 'strategies') {
-    const strategy = ['technical', 'ml', 'nlp'].includes(parts[1]) ? parts[1] : 'technical';
+    const strategy = ['resonance', 'technical', 'ml', 'nlp', 'tracker'].includes(parts[1]) ? parts[1] : 'technical';
     return { view: 'strategies', strategy };
   }
   if (parts[0] === 'watchlist') return { view: 'watchlist' };
@@ -377,9 +397,11 @@ function handleRoute() {
       const changed = state.strategy.selected !== selected;
       state.strategy.selected = selected;
       const needsData = (selected === 'nlp' && !state.strategy.nlp) ||
+        (selected === 'tracker' && !state.strategy.tracker) ||
         (state.strategy.status && state.strategy.status.ready && (
           (selected === 'technical' && !state.strategy.live) ||
-          (selected === 'ml' && !state.strategy.ml)
+          (selected === 'ml' && !state.strategy.ml) ||
+          (selected === 'resonance' && !state.strategy.resonance)
         ));
       if (!state.strategy.status || changed || needsData) initStrategyPage();
       else render();
@@ -1105,21 +1127,84 @@ function nlpCardHTML() {
   return '<section class="panel strategy-mini"><div class="panel-head"><div class="eyebrow">' + icon('sparkles') + 'NLP / LLM</div><h3>NLP 舆情策略</h3><span class="tag green">已上线</span><div class="spacer"></div><span class="sub">' + (nlp ? fmtInt(nlp.cached) + ' 只缓存' : '待扫描') + '</span></div>' + body + '</section>';
 }
 
-async function loadMl() {
+async function loadMl(forceBacktest = false) {
   if (state.strategy.mlLoading) return;
   state.strategy.mlLoading = true;
+  state.strategy.mlError = '';
+  const riskControl = state.strategy.mlRiskControl !== false;
   if (state.view === 'strategies') render();
   try {
-    state.strategy.ml = await API.ml();
-    if (!state.strategy.mlBacktest) {
-      try { state.strategy.mlBacktest = await API.mlBacktest({ rebalanceDays: 10, topN: 20 }); }
-      catch (error) { state.strategy.mlError = cleanError(error); }
+    state.strategy.ml = await API.ml({ maxPerIndustry: riskControl ? 3 : 0 });
+    if (forceBacktest || !state.strategy.mlBacktest || Boolean(state.strategy.mlBacktest.config && state.strategy.mlBacktest.config.riskControl) !== riskControl) {
+      try {
+        state.strategy.mlBacktest = await API.mlBacktest({
+          rebalanceDays: 10,
+          topN: 20,
+          riskControl,
+          maxPerIndustry: riskControl ? 3 : 0,
+          regimeScale: riskControl
+        });
+      } catch (error) { state.strategy.mlError = cleanError(error); }
     }
   } catch (error) {
     state.strategy.mlError = cleanError(error);
   } finally {
     state.strategy.mlLoading = false;
     if (state.view === 'strategies') render();
+  }
+}
+
+async function toggleMlRiskControl() {
+  state.strategy.mlRiskControl = !state.strategy.mlRiskControl;
+  await loadMl(true);
+}
+
+async function loadResonance() {
+  if (state.strategy.resonanceLoading) return;
+  state.strategy.resonanceLoading = true;
+  state.strategy.resonanceError = '';
+  if (state.view === 'strategies') render();
+  try {
+    state.strategy.resonance = await API.resonance({ limit: 20, maxPerIndustry: 3, vetoNegative: true });
+  } catch (error) {
+    state.strategy.resonanceError = cleanError(error);
+  } finally {
+    state.strategy.resonanceLoading = false;
+    if (state.view === 'strategies') render();
+  }
+}
+
+async function loadTracker() {
+  if (state.strategy.trackerLoading) return;
+  state.strategy.trackerLoading = true;
+  state.strategy.trackerError = '';
+  if (state.view === 'strategies') render();
+  try {
+    state.strategy.tracker = await API.tracker({ strategy: 'all', limit: 40 });
+  } catch (error) {
+    state.strategy.trackerError = cleanError(error);
+  } finally {
+    state.strategy.trackerLoading = false;
+    if (state.view === 'strategies') render();
+  }
+}
+
+async function captureTrackerSnapshots() {
+  if (state.strategy.trackerCapturing) return;
+  state.strategy.trackerCapturing = true;
+  state.strategy.trackerError = '';
+  render();
+  try {
+    const res = await API.captureTracker();
+    if (res && res.evaluation) state.strategy.tracker = res.evaluation;
+    const count = (res && res.captured && res.captured.length) || 0;
+    toast(count ? '已归档 ' + count + ' 个策略快照' : '暂无可归档快照（请先确认历史库已就绪）', count ? 'ok' : 'info');
+  } catch (error) {
+    state.strategy.trackerError = cleanError(error);
+    toast('归档失败：' + cleanError(error), 'err');
+  } finally {
+    state.strategy.trackerCapturing = false;
+    render();
   }
 }
 
@@ -1198,6 +1283,7 @@ function handleNlpProgress(payload) {
 function mlBacktestPanelHTML() {
   const bt = state.strategy.mlBacktest;
   const loading = state.strategy.mlLoading;
+  const riskOn = state.strategy.mlRiskControl !== false;
   let body;
   if (loading) {
     body = '<div class="strategy-empty"><span class="spinner"></span><p style="margin-top:8px">加载 LightGBM 并运行样本外回测…</p></div>';
@@ -1205,6 +1291,18 @@ function mlBacktestPanelHTML() {
     body = '<div class="strategy-empty"><p>模型尚未加载或回测失败。</p><button class="btn primary" data-action="load-ml">重新加载</button></div>';
   } else {
     const m = bt.metrics;
+    const base = bt.baseline && bt.baseline.metrics ? bt.baseline.metrics : null;
+    const compareHTML = base
+      ? '<div class="risk-compare">' +
+          '<div class="rc-head"><span>风控前后对比（同一 OOS 区间）</span><span class="tag green">行业≤3 + 择时控仓</span></div>' +
+          '<div class="rc-grid">' +
+            '<div><label>最大回撤</label><b><s class="dim">' + fmtPct(base.maxDrawdown) + '</s> → <span class="up">' + fmtPct(m.maxDrawdown) + '</span></b></div>' +
+            '<div><label>Sharpe / Calmar</label><b><s class="dim">' + base.sharpe.toFixed(2) + '</s> → <span class="gold">' + m.sharpe.toFixed(2) + '</span> / ' + (m.calmar || 0).toFixed(2) + '</b></div>' +
+            '<div><label>单行业峰值</label><b><s class="dim">' + base.maxIndustryShare + '%</s> → ' + m.maxIndustryShare + '%</b></div>' +
+            '<div><label>平均仓位 / 换手</label><b>' + m.avgExposure + '% · 换手 ' + m.avgTurnover + '%</b></div>' +
+          '</div>' +
+        '</div>'
+      : '';
     body = '<div class="backtest-metrics">' +
       '<div class="metric-kv"><label>样本外累计</label><b class="' + (m.totalReturn >= 0 ? 'up' : 'down') + '">' + fmtPct(m.totalReturn) + '</b></div>' +
       '<div class="metric-kv"><label>年化</label><b class="' + (m.annualized >= 0 ? 'up' : 'down') + '">' + fmtPct(m.annualized) + '</b></div>' +
@@ -1213,27 +1311,34 @@ function mlBacktestPanelHTML() {
       '<div class="metric-kv"><label>最大回撤</label><b class="down">' + fmtPct(m.maxDrawdown) + '</b></div>' +
       '<div class="metric-kv"><label>胜率</label><b>' + m.winRate.toFixed(1) + '%</b></div>' +
       '</div>' +
+      compareHTML +
       '<div class="equity-wrap"><canvas id="mlEquityChart"></canvas></div>' +
       '<div class="backtest-foot"><span>' + esc(bt.startDate) + ' → ' + esc(bt.endDate) + '</span><span class="spacer"></span><span>10 日调仓 · Top 20 · 双边 0.15%</span></div>' +
-      '<div class="backtest-warning">' + bt.warnings.slice(0, 2).map(esc).join('<br>') + '</div>';
+      '<div class="backtest-warning">' + bt.warnings.slice(0, 3).map(esc).join('<br>') + '</div>';
   }
-  return '<section class="panel backtest-panel"><div class="panel-head"><h3>LightGBM 样本外回测</h3><span class="sub">中证 500 基准</span></div>' + body + '</section>';
+  return '<section class="panel backtest-panel"><div class="panel-head"><h3>LightGBM 样本外回测</h3><div class="spacer"></div><button class="btn sm risk-toggle' + (riskOn ? ' active' : '') + '" data-action="toggle-ml-risk">' + (riskOn ? '风控：开' : '风控：关') + '</button></div>' + body + '</section>';
 }
 
 function mlModelPanelHTML() {
   const ml = state.strategy.ml;
   if (!ml) return '';
   const m = ml.model;
-  return '<section class="panel model-info-panel"><div class="panel-head"><h3>模型与目标</h3><span class="sub">可复现基线</span></div>' +
+  const rc = ml.riskControl || null;
+  const regime = rc && rc.regime ? rc.regime : null;
+  const ind = rc && rc.industrySummary ? rc.industrySummary : null;
+  const indText = ind && ind.list && ind.list.length
+    ? ind.list.slice(0, 3).map((x) => x.industry + '(' + x.count + ')').join(' · ')
+    : '--';
+  return '<section class="panel model-info-panel"><div class="panel-head"><h3>模型与风控状态</h3><span class="sub">可复现基线</span></div>' +
     '<div class="model-facts">' +
-      '<div><label>模型</label><b>LightGBM · ' + (m.trees || 100) + ' 棵树</b></div>' +
-      '<div><label>特征</label><b>15 个价量特征</b></div>' +
-      '<div><label>目标</label><b>' + (m.label === 'industry_neutral' ? '10 日行业中性超额' : '10 日原始超额') + '</b></div>' +
-      '<div><label>训练</label><b>' + esc(m.trainStart) + ' → ' + esc(m.trainEnd) + '</b></div>' +
-      '<div><label>样本外</label><b>' + esc(m.testStart) + ' → ' + esc(m.testEnd) + '</b></div>' +
+      '<div><label>模型 / 特征</label><b>LightGBM ' + (m.trees || 100) + ' 树 · 15 特征</b></div>' +
+      '<div><label>训练目标</label><b>' + (m.label === 'industry_neutral' ? '10 日行业中性超额' : '10 日原始超额') + '</b></div>' +
+      '<div><label>样本外区间</label><b>' + esc(m.testStart) + ' → ' + esc(m.testEnd) + '</b></div>' +
       '<div><label>RankIC / ICIR</label><b>' + m.rankIC.toFixed(3) + ' / ' + m.icir.toFixed(2) + '</b></div>' +
+      (regime ? '<div><label>当前择时仓位</label><b>' + Math.round(regime.exposure * 100) + '% · ' + esc(regime.label) + '</b></div>' : '') +
+      (ind ? '<div><label>行业分散 (' + ind.unique + ' 行业)</label><b>' + esc(indText) + '</b></div>' : '') +
     '</div>' +
-    '<div class="backtest-warning" style="padding:0 0 2px">树模型优先优化 Top20 尾部，RankIC 不是唯一指标；最大回撤较高时请降低仓位。</div></section>';
+    '<div class="backtest-warning" style="padding:0 0 2px">行业上限与中证 500 择时仅使用信号日及之前数据（无未来函数）；强趋势急跌反弹期择时存在滞后风险。</div></section>';
 }
 
 function renderMlPage() {
@@ -1261,13 +1366,14 @@ function renderMlPage() {
 
 function nlpRowHTML(item) {
   const tags = ((item.llmTags && item.llmTags.length ? item.llmTags : item.tags) || []).slice(0, 3);
+  const cats = (item.categories || []).slice(0, 2);
   const evidence = item.llmSummary || (item.evidence && item.evidence[0] ? item.evidence[0].title : item.reason);
   const source = item.evidence && item.evidence[0] ? item.evidence[0].source + ' · ' + item.evidence[0].date : '近期无明确事件';
   return '<div class="nlp-row" data-code="' + esc(item.code) + '">' +
     '<span class="rank">' + String(item.rank || 0).padStart(2, '0') + '</span>' +
-    '<div class="nlp-main"><div class="nlp-title"><b>' + esc(item.name) + '</b><span>' + esc(item.code) + ' · ' + esc(item.industry || '') + '</span></div>' +
+    '<div class="nlp-main"><div class="nlp-title"><b>' + esc(item.name) + '</b><span>' + esc(item.code) + ' · ' + esc(item.industry || '') + '</span>' + (item.riskFlag ? '<span class="tag red">风控警示</span>' : '') + '</div>' +
     '<div class="nlp-evidence">' + esc(String(evidence || '').slice(0, 96)) + '</div>' +
-    '<div class="nlp-meta"><span>' + esc(source) + '</span>' + tags.map((tag) => '<span class="tag">' + esc(tag) + '</span>').join('') + (item.llm ? '<span class="tag gold">LLM</span>' : '') + '</div>' +
+    '<div class="nlp-meta"><span>' + esc(source) + '</span>' + cats.map((c) => '<span class="tag gold">' + esc(c) + '</span>').join('') + tags.map((tag) => '<span class="tag">' + esc(tag) + '</span>').join('') + (item.llm ? '<span class="tag green">LLM</span>' : '') + '</div>' +
     (item.llmRisk ? '<div class="nlp-risk">风险：' + esc(item.llmRisk) + '</div>' : '') +
     '</div>' +
     '<div class="nlp-sentiment ' + tone(item.sentiment) + '">' + (item.sentiment > 0 ? '+' : '') + Number(item.sentiment).toFixed(0) + '</div>' +
@@ -1309,22 +1415,203 @@ function renderNlpPage() {
         '</div>' +
         '<div class="backtest-warning" style="padding:0 0 2px">LLM 只做辅助解读，不直接产生买卖指令。点击「LLM 精评」会消耗一次模型调用，只发送当前 Top 10 的标题/摘要。</div>' +
       '</section>' +
-      '<section class="panel model-info-panel"><div class="panel-head"><h3>事件评分方法</h3><span class="sub">可解释</span></div>' +
+      '<section class="panel model-info-panel"><div class="panel-head"><h3>事件评分方法</h3><span class="sub">否定词去误判</span></div>' +
         '<div class="model-facts">' +
-          '<div><label>正向</label><b>预增 / 回购 / 增持 / 中标 / 分红</b></div>' +
-          '<div><label>负向</label><b>预亏 / 减持 / 立案 / 问询 / 退市</b></div>' +
-          '<div><label>时间</label><b>10 日指数衰减</b></div>' +
-          '<div><label>来源</label><b>公告权重高于资讯</b></div>' +
+          '<div><label>复合优先</label><b>终止减持 / 增长不及预期 / 撤销警示</b></div>' +
+          '<div><label>否定窗口</label><b>过滤「不存在亏损」「无处罚」等误判</b></div>' +
+          '<div><label>风控否决</label><b>立案 / 处罚 / 预亏 / 减持触发联动过滤</b></div>' +
+          '<div><label>时间基准</label><b>10 日指数衰减 · 北京时间归档</b></div>' +
         '</div>' +
-        '<div class="backtest-warning" style="padding:0 0 2px">只看标题中真正以该股票为主角的报道，避免市场综述顺带提及造成误判。</div>' +
+        '<div class="backtest-warning" style="padding:0 0 2px">仅统计标题以该股票为主角的公告/资讯，并按子句拆分与长度优先掩码避免重复计分。</div>' +
       '</section>' +
     '</aside>' +
   '</div>';
 }
 
+function resonanceRowHTML(item) {
+  const tierClass = item.tier === 'triple' ? 'gold' : item.tier === 'dual' ? 'green' : '';
+  const tech = item.sources && item.sources.technical;
+  const ml = item.sources && item.sources.ml;
+  const nlp = item.sources && item.sources.nlp;
+  const badges = [
+    '<span class="tag ' + tierClass + '">' + esc(item.tierLabel || '研究候选') + '</span>',
+    ml ? '<span class="tag">ML #' + ml.rank + '</span>' : '',
+    tech ? '<span class="tag">量价 #' + tech.rank + '</span>' : '',
+    nlp ? '<span class="tag ' + (nlp.sentiment >= 15 ? 'green' : nlp.sentiment <= -15 ? 'red' : '') + '">舆情 ' + (nlp.sentiment > 0 ? '+' : '') + Math.round(nlp.sentiment) + '</span>' : ''
+  ].filter(Boolean).join('');
+  return '<div class="resonance-row" data-code="' + esc(item.code) + '">' +
+    '<span class="rank">' + String(item.rank || 0).padStart(2, '0') + '</span>' +
+    '<div class="strategy-name"><b>' + esc(item.name) + '</b><span>' + esc(item.code) + ' · ' + esc(item.industry || '') + ' · ' + esc(item.board || '') + '</span><div class="reason">' + esc(item.reason || '') + '</div></div>' +
+    '<div class="res-badges">' + badges + '</div>' +
+    '<div class="strategy-quote"><strong>' + fmtPrice(item.price) + '</strong><span class="' + tone(item.pct) + '">' + fmtPct(item.pct) + '</span></div>' +
+    '<div class="strategy-score"><b>' + Number(item.score).toFixed(1) + '</b><div class="bar"><i style="width:' + clamp(item.score, 0, 100) + '%"></i></div></div>' +
+  '</div>';
+}
+
+function renderResonancePage() {
+  const res = state.strategy.resonance;
+  const loading = state.strategy.resonanceLoading;
+  let rows;
+  if (loading) {
+    rows = '<div class="strategy-empty"><span class="spinner"></span><p style="margin-top:8px">合成量价技术、LightGBM 与本地 NLP 舆情…</p></div>';
+  } else if (!res) {
+    rows = '<div class="strategy-empty"><p>共振策略尚未计算。</p><button class="btn primary" data-action="load-resonance">开始合成</button></div>';
+  } else if (!res.picks.length) {
+    rows = '<div class="strategy-empty"><p>今日没有满足条件的共振研究候选。</p></div>';
+  } else {
+    rows = res.picks.map(resonanceRowHTML).join('');
+  }
+
+  const sum = res && res.summary ? res.summary : null;
+  const regime = sum && sum.regime ? sum.regime : null;
+  const vetoed = (res && res.vetoed) || [];
+  const vetoListHTML = vetoed.length
+    ? vetoed.map((item) => {
+        const vr = (item.vetoReasons && item.vetoReasons[0]) || null;
+        const tag = vr && vr.tags && vr.tags[0] ? vr.tags[0] : '负面舆情';
+        const title = vr ? vr.title : (item.reason || '舆情负向触发拦截');
+        const dt = vr && vr.date ? vr.source + ' · ' + vr.date : '';
+        return '<div class="veto-item" data-code="' + esc(item.code) + '">' +
+          '<div class="veto-head"><b>' + esc(item.name) + '</b><span>' + esc(item.code) + ' · 原排 #' + item.preVetoRank + '</span><div class="spacer"></div><span class="tag red">' + esc(tag) + '</span></div>' +
+          '<div class="veto-title">' + esc(String(title).slice(0, 68)) + '</div>' +
+          (dt ? '<div class="veto-meta">' + esc(dt) + '</div>' : '') +
+        '</div>';
+      }).join('')
+    : '<div class="strategy-empty" style="padding:20px 16px"><p>当前高分候选中未检出重大负面公告/舆情拦截标的。</p></div>';
+
+  return '<div class="strategy-grid">' +
+    '<section class="panel strategy-picks">' +
+      '<div class="panel-head"><div class="eyebrow">' + icon('zap') + 'MULTI-STRATEGY FUSION</div><h3>三策共振研究候选</h3><span class="sub">' + (res ? '截至 ' + esc(res.asOf) + ' · 候选 ' + res.candidateCount + ' 只' : '量价 × ML × NLP') + '</span><div class="spacer"></div><button class="link-btn" data-action="load-resonance">刷新合成' + icon('refresh') + '</button></div>' +
+      '<div class="strategy-picks">' + rows + '</div>' +
+      '<div class="picks-foot"><span>' + icon('shield') + ' 46% ML + 44% 量价 + 10% NLP · 单行业≤3</span><span class="dotline"></span><span>负面公告自动一票否决</span></div>' +
+    '</section>' +
+    '<aside class="strategy-side">' +
+      '<section class="panel model-info-panel"><div class="panel-head"><h3>共振概览</h3><span class="sub">横截面合成</span></div>' +
+        '<div class="model-facts">' +
+          '<div><label>三策共振</label><b>' + (sum ? sum.tripleCount : 0) + ' 只</b></div>' +
+          '<div><label>双策共振</label><b>' + (sum ? sum.dualCount : 0) + ' 只</b></div>' +
+          '<div><label>风控拦截</label><b>' + (sum ? sum.vetoedCount : 0) + ' 只</b></div>' +
+          '<div><label>本地舆情覆盖</label><b>' + (sum ? sum.nlpCachedCount : 0) + ' 只</b></div>' +
+          (regime ? '<div><label>建议研究仓位</label><b>' + Math.round(regime.exposure * 100) + '% · ' + esc(regime.label) + '</b></div>' : '') +
+          (sum && sum.industrySummary ? '<div><label>行业分散</label><b>' + sum.industrySummary.unique + ' 行业 · 单行业≤' + sum.maxPerIndustry + '</b></div>' : '') +
+        '</div>' +
+        '<div class="backtest-warning" style="padding:0 0 2px">若本地舆情覆盖数偏少，可先在「NLP 舆情」页执行一次扫描，共振页会自动接入最新公告风险过滤。</div>' +
+      '</section>' +
+      '<section class="panel model-info-panel"><div class="panel-head"><h3>负面舆情拦截清单</h3><span class="sub">' + vetoed.length + ' 只已过滤</span></div>' +
+        '<div class="veto-list">' + vetoListHTML + '</div>' +
+      '</section>' +
+    '</aside>' +
+  '</div>';
+}
+
+function fmtTrackerMetric(m) {
+  if (!m) return '<span class="dim">--</span>';
+  const cls = m.avgReturn >= 0 ? 'up' : 'down';
+  const exCls = m.excess >= 0 ? 'up' : 'down';
+  return '<span class="' + cls + '">' + fmtPct(m.avgReturn) + '</span><small class="' + exCls + '">超额 ' + fmtPct(m.excess) + '</small>';
+}
+
+function renderTrackerPage() {
+  const tr = state.strategy.tracker;
+  const loading = state.strategy.trackerLoading;
+  const capturing = state.strategy.trackerCapturing;
+  const filter = state.strategy.trackerFilter || 'all';
+  const expandedId = state.strategy.trackerExpandedId;
+
+  const summaryOrder = ['resonance', 'technical', 'ml', 'nlp'];
+  const cardsHTML = tr && tr.summaryByStrategy
+    ? '<div class="tracker-cards">' + summaryOrder.map((key) => {
+        const s = tr.summaryByStrategy[key];
+        const m = s.t10 || s.t5 || s.latest;
+        const horizonLabel = s.t10 ? 'T+10 均收益' : s.t5 ? 'T+5 均收益' : '最新跟踪';
+        return '<div class="panel tracker-card' + (filter === key ? ' active' : '') + '" data-tracker-filter="' + key + '">' +
+          '<div class="tc-head"><b>' + esc(s.label) + '</b><span class="tag">' + s.snapshotCount + ' 期</span></div>' +
+          '<div class="tc-val ' + (m ? tone(m.avgReturn) : '') + '">' + (m ? fmtPct(m.avgReturn) : '待积累') + '</div>' +
+          '<div class="tc-sub">' + (m ? horizonLabel + ' · 超额 ' + fmtPct(m.excess) + ' · 胜率 ' + m.winRate + '%' : '已有 ' + s.snapshotCount + ' 期快照，T+1 后开始计收益') + '</div>' +
+        '</div>';
+      }).join('') + '</div>'
+    : '';
+
+  const filters = [
+    ['all', '全部策略'],
+    ['resonance', '三策共振'],
+    ['technical', '量价技术'],
+    ['ml', '机器学习'],
+    ['nlp', 'NLP 舆情']
+  ];
+  const filterBar = '<div class="tracker-bar">' +
+    '<div class="tracker-filters">' + filters.map(([k, label]) => '<button class="btn sm' + (filter === k ? ' primary' : '') + '" data-tracker-filter="' + k + '">' + label + '</button>').join('') + '</div>' +
+    '<div class="spacer"></div>' +
+    '<button class="btn sm primary" data-action="capture-tracker"' + (capturing ? ' disabled' : '') + '>' + icon('plus') + (capturing ? '归档中…' : '归档今日全部快照') + '</button>' +
+    '<button class="btn sm" data-action="load-tracker">' + icon('refresh') + '刷新评估</button>' +
+  '</div>';
+
+  let tableHTML;
+  if (loading) {
+    tableHTML = '<div class="strategy-empty"><span class="spinner"></span><p style="margin-top:8px">正在对照本地历史库与行情评估已归档信号…</p></div>';
+  } else if (!tr || !tr.snapshots.length) {
+    tableHTML = '<div class="strategy-empty"><div class="orb" style="width:44px;height:44px;margin:0 auto 10px">' + icon('activity') + '</div><p>尚未归档历史策略快照。点击右上角「归档今日全部快照」，此后每次打开策略页也会自动按日期记录，用于 T+5 / T+10 / T+20 真实跟踪。</p></div>';
+  } else {
+    const list = filter === 'all' ? tr.snapshots : tr.snapshots.filter((s) => s.strategy === filter);
+    if (!list.length) {
+      tableHTML = '<div class="strategy-empty"><p>该策略暂无已归档快照，点击「归档今日全部快照」即可开始记录。</p></div>';
+    } else {
+      tableHTML = '<div class="tracker-table">' +
+        '<div class="tt-head"><span>信号日期</span><span>策略</span><span>状态</span><span>最新跟踪</span><span>T+5</span><span>T+10</span><span>T+20</span></div>' +
+        list.map((snap) => {
+          const isOpen = expandedId === snap.id;
+          const statusLabel = snap.status === 'settled'
+            ? '已满 20 日'
+            : snap.status === 'tracking'
+              ? '跟踪中 · ' + snap.holdingDays + '日'
+              : '待 T+1 生效';
+          const statusCls = snap.status === 'settled' ? 'green' : snap.status === 'tracking' ? 'gold' : '';
+          const picksHTML = isOpen
+            ? '<div class="tracker-picks">' +
+                '<div class="tp-head"><span>标的</span><span>信号价 / 入场价</span><span>最新</span><span>T+5</span><span>T+10</span><span>T+20</span></div>' +
+                snap.picks.slice(0, 20).map((p) => {
+                  const cell = (x) => x ? '<span class="' + tone(x.ret) + '">' + fmtPct(x.ret) + '</span>' : '<span class="dim">--</span>';
+                  return '<div class="tp-row" data-code="' + esc(p.code) + '">' +
+                    '<span><b>' + esc(p.name) + '</b> <em class="dim">' + esc(p.code) + ' · ' + esc(p.industry || '') + '</em></span>' +
+                    '<span class="mono">' + fmtPrice(p.entryPrice || p.signalPrice) + '</span>' +
+                    cell(p.latest) + cell(p.t5) + cell(p.t10) + cell(p.t20) +
+                  '</div>';
+                }).join('') +
+              '</div>'
+            : '';
+          return '<div class="tt-group">' +
+            '<div class="tt-row' + (isOpen ? ' open' : '') + '" data-tracker-toggle="' + esc(snap.id) + '">' +
+              '<span class="mono">' + esc(snap.date) + '</span>' +
+              '<span><span class="tag">' + esc(snap.strategyLabel) + '</span> <em class="dim">' + snap.pickCount + '只</em></span>' +
+              '<span><span class="tag ' + statusCls + '">' + statusLabel + '</span></span>' +
+              '<span class="tt-metric">' + fmtTrackerMetric(snap.latest) + '</span>' +
+              '<span class="tt-metric">' + fmtTrackerMetric(snap.t5) + '</span>' +
+              '<span class="tt-metric">' + fmtTrackerMetric(snap.t10) + '</span>' +
+              '<span class="tt-metric">' + fmtTrackerMetric(snap.t20) + '</span>' +
+            '</div>' + picksHTML +
+          '</div>';
+        }).join('') +
+      '</div>';
+    }
+  }
+
+  return cardsHTML +
+    '<section class="panel tracker-panel">' +
+      '<div class="panel-head"><div class="eyebrow">' + icon('activity') + 'PAPER TRACKING</div><h3>历史信号实盘跟踪</h3><span class="sub">' + (tr ? '已归档 ' + tr.totalSnapshots + ' 期 · ' + tr.totalDates + ' 个交易日 · 基准中证 500' : '真实快照追踪') + '</span></div>' +
+      filterBar + tableHTML +
+      '<div class="picks-foot"><span>' + icon('shield') + ' 仅统计真实归档后的 T+1 开盘入场与后续真实收益，不伪造回填</span><span class="dotline"></span><span>点击任意行展开当期 Top 20 明细</span></div>' +
+    '</section>';
+}
+
 function renderStrategies() {
   const selected = state.strategy.selected || 'technical';
   const meta = {
+    resonance: {
+      eyebrow: 'MULTI-STRATEGY FUSION',
+      title: '三策共振合成',
+      heroTitle: '三策共振与风控过滤',
+      desc: '将量价技术、LightGBM 机器学习与本地 NLP 舆情横截面合成，突出多策略共振标的并自动拦截重大负面公告风险。'
+    },
     technical: {
       eyebrow: 'QUANT TECHNICAL',
       title: '量价技术策略',
@@ -1334,24 +1621,34 @@ function renderStrategies() {
     ml: {
       eyebrow: 'MACHINE LEARNING',
       title: '机器学习策略',
-      heroTitle: '样本外排序',
-      desc: '15 个价量特征、100 棵 LightGBM 浅树，目标为 10 日行业中性超额；优化 Top20 尾部，降低行业偏配。'
+      heroTitle: '样本外排序与回撤风控',
+      desc: '15 个价量特征、100 棵 LightGBM 浅树（10 日行业中性超额），配套单行业上限与中证 500 趋势/波动率动态控仓。'
     },
     nlp: {
       eyebrow: 'NLP / LLM',
       title: 'NLP 舆情策略',
       heroTitle: '实时事件雷达',
-      desc: '公告与资讯事件评分，本地规则先跑，配置 Key 后对 Top 10 做一次 LLM 精评并保留原文证据。'
+      desc: '公告与资讯事件评分（含否定词与复合短语去误判、北京时间归档），配置 Key 后可做 Top 10 LLM 精评。'
+    },
+    tracker: {
+      eyebrow: 'PAPER TRACKING',
+      title: '历史信号实盘跟踪',
+      heroTitle: '历史信号实盘复盘',
+      desc: '按交易日归档各策略 Top 20 真实快照，持续跟踪 T+5 / T+10 / T+20 相对中证 500 的真实表现与策略衰减。'
     }
   }[selected];
   const status = state.strategy.status;
   const ready = Boolean(status && status.ready);
   const loadingLive = state.strategy.loadingLive;
   let content;
-  if (selected === 'ml') {
+  if (selected === 'resonance') {
+    content = renderResonancePage();
+  } else if (selected === 'ml') {
     content = renderMlPage();
   } else if (selected === 'nlp') {
     content = renderNlpPage();
+  } else if (selected === 'tracker') {
+    content = renderTrackerPage();
   } else {
     let rows;
     if (!status) {
@@ -1374,10 +1671,13 @@ function renderStrategies() {
       '<aside class="strategy-side">' + backtestPanelHTML() + '</aside>' +
     '</div>';
   }
-  const error = (state.strategy.error || state.strategy.mlError || state.strategy.nlpError) ? '<div class="test-result err show" style="margin:0 20px 12px">' + esc(state.strategy.error || state.strategy.mlError || state.strategy.nlpError) + '</div>' : '';
+  const errMsg = state.strategy.error || state.strategy.mlError || state.strategy.nlpError || state.strategy.resonanceError || state.strategy.trackerError;
+  const error = errMsg ? '<div class="test-result err show" style="margin:0 20px 12px">' + esc(errMsg) + '</div>' : '';
+  const heroIcon = selected === 'ml' ? 'cpu' : selected === 'nlp' ? 'sparkles' : selected === 'resonance' ? 'zap' : 'activity';
+  const badgeLabel = { resonance: '三策共振', technical: '量价技术', ml: 'LightGBM', nlp: 'NLP / LLM', tracker: '实盘跟踪' }[selected] || '策略';
   return '<div class="strategies view-enter">' +
-    '<div class="strategy-hero"><div><div class="eyebrow">' + icon(selected === 'ml' ? 'cpu' : selected === 'nlp' ? 'sparkles' : 'activity') + esc(meta.eyebrow) + '</div><h2>' + esc(meta.heroTitle || meta.title) + '</h2><p>' + esc(meta.desc) + '</p></div><div class="spacer"></div><div class="strategy-badges"><span class="tag green">' + (selected === 'technical' ? '量价技术' : selected === 'ml' ? 'LightGBM' : 'NLP / LLM') + ' · 当前页面</span><span class="tag">独立数据与回测</span></div></div>' +
-    (selected === 'nlp' ? '' : historyBannerHTML()) + error + content +
+    '<div class="strategy-hero"><div><div class="eyebrow">' + icon(heroIcon) + esc(meta.eyebrow) + '</div><h2>' + esc(meta.heroTitle || meta.title) + '</h2><p>' + esc(meta.desc) + '</p></div><div class="spacer"></div><div class="strategy-badges"><span class="tag green">' + badgeLabel + ' · 当前页面</span><span class="tag">研究候选 · 非投资建议</span></div></div>' +
+    (selected === 'nlp' || selected === 'tracker' ? '' : historyBannerHTML()) + error + content +
     '<div style="display:flex;justify-content:space-between;color:#465166;font-size:9px;padding:0 2px 4px"><span>数据：东方财富公开行情 · 本地历史库 · 前 800 只成交额股票</span><span>回测存在幸存者偏差与执行近似，仅供研究</span></div>' +
     '</div>';
 }
@@ -1407,6 +1707,8 @@ async function initStrategyPage() {
     if (status.syncing && status.progress) state.strategy.progress = status.progress;
     if (selected === 'nlp' && !state.strategy.nlp) {
       await loadNlp();
+    } else if (selected === 'tracker' && !state.strategy.tracker) {
+      await loadTracker();
     } else if (status.ready) {
       if (selected === 'technical' && !state.strategy.live) {
         state.strategy.loadingLive = true;
@@ -1419,6 +1721,8 @@ async function initStrategyPage() {
         state.strategy.loadingLive = false;
       } else if (selected === 'ml' && !state.strategy.ml) {
         await loadMl();
+      } else if (selected === 'resonance' && !state.strategy.resonance) {
+        await loadResonance();
       }
     }
   } catch (error) {
@@ -1433,9 +1737,11 @@ async function initStrategyPage() {
     }
     const current = state.strategy.selected || 'technical';
     const missing = (current === 'nlp' && !state.strategy.nlp) ||
+      (current === 'tracker' && !state.strategy.tracker) ||
       (state.strategy.status && state.strategy.status.ready && (
         (current === 'technical' && !state.strategy.live) ||
-        (current === 'ml' && !state.strategy.ml)
+        (current === 'ml' && !state.strategy.ml) ||
+        (current === 'resonance' && !state.strategy.resonance)
       ));
     if (missing) setTimeout(() => initStrategyPage(), 0);
   }
@@ -1711,7 +2017,26 @@ function onViewClick(event) {
     if (action === 'run-backtest') { runTechnicalBacktest(true); return; }
     if (action === 'scan-nlp') { scanNlp(); return; }
     if (action === 'nlp-llm') { runNlpLlm(); return; }
-    if (action === 'load-ml') { loadMl(); return; }
+    if (action === 'load-ml') { loadMl(true); return; }
+    if (action === 'toggle-ml-risk') { toggleMlRiskControl(); return; }
+    if (action === 'load-resonance') { loadResonance(); return; }
+    if (action === 'load-tracker') { loadTracker(); return; }
+    if (action === 'capture-tracker') { captureTrackerSnapshots(); return; }
+  }
+
+  const trackerFilterEl = event.target.closest('[data-tracker-filter]');
+  if (trackerFilterEl) {
+    state.strategy.trackerFilter = trackerFilterEl.dataset.trackerFilter || 'all';
+    render();
+    return;
+  }
+
+  const trackerToggleEl = event.target.closest('[data-tracker-toggle]');
+  if (trackerToggleEl) {
+    const id = trackerToggleEl.dataset.trackerToggle;
+    state.strategy.trackerExpandedId = state.strategy.trackerExpandedId === id ? null : id;
+    render();
+    return;
   }
 
   const rangeEl = event.target.closest('[data-range]');
@@ -1967,7 +2292,7 @@ function bindEvents() {
     resizeTimer = setTimeout(() => {
       if (state.view === 'stock' && state.detail) drawDetailCharts();
       if (state.view === 'dashboard' && state.overview) drawDashboardCharts();
-      if (state.view === 'strategies' && state.strategy.backtest) drawStrategyCharts();
+      if (state.view === 'strategies' && (state.strategy.backtest || state.strategy.mlBacktest)) drawStrategyCharts();
     }, 180);
   });
 
@@ -1979,10 +2304,12 @@ function bindEvents() {
       if (input) { input.focus(); input.select(); }
       return;
     }
+    if (meta && event.key === ',') { event.preventDefault(); openSettings(); return; }
     if (meta && event.key === '1') { event.preventDefault(); navigate('#/screener'); return; }
     if (meta && event.key === '2') { event.preventDefault(); navigate('#/watchlist'); return; }
     if (meta && event.key === '3') { event.preventDefault(); navigate('#/dashboard'); return; }
-    if (meta && event.key === '4') { event.preventDefault(); navigate('#/strategies/' + (state.strategy.selected || 'technical')); return; }
+    if (meta && event.key === '4') { event.preventDefault(); navigate('#/strategies/' + (state.strategy.selected || 'resonance')); return; }
+    if (meta && event.key === '5') { event.preventDefault(); navigate('#/strategies/tracker'); return; }
     if (event.key === 'Escape') {
       if (document.getElementById('modalRoot').dataset.open) { closeSettings(); return; }
       hideSearch();
@@ -1996,7 +2323,14 @@ async function refreshCurrent(manual) {
   try {
     if (state.view === 'stock') await loadDetail(state.detailCode, true);
     else if (state.view === 'screener') await loadStocks(true);
-    else if (state.view === 'strategies') await refreshTechnical();
+    else if (state.view === 'strategies') {
+      const sel = state.strategy.selected || 'technical';
+      if (sel === 'resonance') await loadResonance();
+      else if (sel === 'ml') await loadMl(true);
+      else if (sel === 'nlp') await loadNlp();
+      else if (sel === 'tracker') await loadTracker();
+      else await refreshTechnical();
+    }
     else await loadOverview(true);
     if (manual && state.view !== 'strategies') toast('行情已更新');
   } catch (error) {
@@ -2018,6 +2352,10 @@ function startAutoRefresh() {
 }
 
 function applyPlatformLabels(platform) {
+  if (platform === 'darwin') {
+    document.documentElement.classList.add('platform-mac');
+    return;
+  }
   if (platform !== 'win32') return;
   document.documentElement.classList.add('platform-win');
   const input = document.getElementById('searchInput');
@@ -2026,8 +2364,31 @@ function applyPlatformLabels(platform) {
   if (shortcut) shortcut.textContent = 'Ctrl 1';
 }
 
+function bindNativePlatformEvents() {
+  if (typeof API.onFullscreenChange === 'function') {
+    API.onFullscreenChange((isFull) => {
+      document.documentElement.classList.toggle('is-fullscreen', Boolean(isFull));
+    });
+  }
+  if (typeof API.onMenuCommand === 'function') {
+    API.onMenuCommand((command) => {
+      if (!command) return;
+      if (command === 'open-settings') openSettings();
+      else if (command === 'focus-search') {
+        const input = document.getElementById('searchInput');
+        if (input) { input.focus(); input.select(); }
+      } else if (command === 'refresh') {
+        refreshCurrent(true);
+      } else if (String(command).startsWith('route:')) {
+        navigate(String(command).slice(6));
+      }
+    });
+  }
+}
+
 async function init() {
   bindEvents();
+  bindNativePlatformEvents();
   render();
   const bootMsg = document.getElementById('bootMsg');
   const bootBar = document.getElementById('bootBar');

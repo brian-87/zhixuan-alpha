@@ -6,6 +6,7 @@ const { rawAt } = require('./technical');
 const { mlFeatureVector } = require('./ml-features');
 
 const MODEL_PATH = path.join(__dirname, '..', '..', 'models', 'ml-v4-ind.json');
+const DEFAULT_MAX_PER_INDUSTRY = 3;
 const clamp = (v, min, max) => Math.min(max, Math.max(min, v));
 
 function loadModel() {
@@ -70,6 +71,107 @@ function findBarIndex(dates, target) {
   return -1;
 }
 
+/**
+ * Zero-look-ahead market regime exposure scaler using only benchmark closes <= signalIdx.
+ */
+function computeRegimeExposure(benchmark, signalIdx) {
+  if (!benchmark || !Array.isArray(benchmark.closes) || signalIdx < 60 || signalIdx >= benchmark.closes.length) {
+    return { exposure: 1, key: 'normal', label: '正常满仓', ma20Diff: 0, ma60Diff: 0, vol20: 0, dd60: 0 };
+  }
+  const closes = benchmark.closes;
+  const close = closes[signalIdx];
+  let sum20 = 0;
+  for (let i = signalIdx - 19; i <= signalIdx; i += 1) sum20 += closes[i];
+  const ma20 = sum20 / 20;
+
+  let sum60 = 0;
+  let peak60 = 0;
+  for (let i = signalIdx - 59; i <= signalIdx; i += 1) {
+    sum60 += closes[i];
+    if (closes[i] > peak60) peak60 = closes[i];
+  }
+  const ma60 = sum60 / 60;
+  const dd60 = peak60 > 0 ? close / peak60 - 1 : 0;
+
+  const rets = [];
+  for (let i = signalIdx - 19; i <= signalIdx; i += 1) {
+    if (closes[i - 1] > 0) rets.push(closes[i] / closes[i - 1] - 1);
+  }
+  const meanRet = rets.length ? rets.reduce((a, b) => a + b, 0) / rets.length : 0;
+  const varRet = rets.length > 1
+    ? rets.reduce((sum, r) => sum + (r - meanRet) ** 2, 0) / (rets.length - 1)
+    : 0;
+  const vol20 = Math.sqrt(varRet) * Math.sqrt(252);
+
+  const ma20Diff = ma20 > 0 ? ((close / ma20) - 1) * 100 : 0;
+  const ma60Diff = ma60 > 0 ? ((close / ma60) - 1) * 100 : 0;
+
+  let exposure = 1.0;
+  let key = 'normal';
+  let label = '趋势良好 · 正常仓位';
+  if (close < ma20 && close < ma60) {
+    if (vol20 >= 0.32 || dd60 <= -0.12) {
+      exposure = 0.25;
+      key = 'defensive_high_vol';
+      label = '弱势高波 · 深度防守';
+    } else {
+      exposure = 0.35;
+      key = 'defensive';
+      label = '均线压制 · 防守降仓';
+    }
+  } else if (close < ma20 || close < ma60 || vol20 >= 0.28) {
+    exposure = 0.65;
+    key = 'neutral';
+    label = '震荡分化 · 中性控仓';
+  }
+
+  return {
+    exposure,
+    key,
+    label,
+    ma20Diff: Number(ma20Diff.toFixed(2)),
+    ma60Diff: Number(ma60Diff.toFixed(2)),
+    vol20: Number((vol20 * 100).toFixed(1)),
+    dd60: Number((dd60 * 100).toFixed(2))
+  };
+}
+
+function selectWithIndustryCap(sortedItems, limit, maxPerIndustry, industryGetter) {
+  if (!maxPerIndustry || maxPerIndustry <= 0) {
+    const selected = sortedItems.slice(0, limit);
+    return { selected, droppedByCap: 0 };
+  }
+  const counts = new Map();
+  const selected = [];
+  let droppedByCap = 0;
+  for (const item of sortedItems) {
+    const ind = industryGetter(item) || '其他';
+    const current = counts.get(ind) || 0;
+    if (current >= maxPerIndustry) {
+      droppedByCap += 1;
+      continue;
+    }
+    counts.set(ind, current + 1);
+    selected.push(item);
+    if (selected.length >= limit) break;
+  }
+  return { selected, droppedByCap };
+}
+
+function summarizeIndustries(items, industryGetter) {
+  const counts = new Map();
+  for (const item of items) {
+    const ind = industryGetter(item) || '其他';
+    counts.set(ind, (counts.get(ind) || 0) + 1);
+  }
+  const list = [...counts.entries()]
+    .map(([industry, count]) => ({ industry, count }))
+    .sort((a, b) => b.count - a.count);
+  const maxCount = list.length ? list[0].count : 0;
+  const maxShare = items.length ? Number(((maxCount / items.length) * 100).toFixed(1)) : 0;
+  return { list: list.slice(0, 6), unique: list.length, maxCount, maxShare };
+}
+
 class MlStrategy {
   constructor(history, technical) {
     this.history = history;
@@ -82,13 +184,17 @@ class MlStrategy {
     return this.model;
   }
 
-  async latest(limit = 20) {
+  async latest(limit = 20, options = {}) {
     const model = this.getModel();
+    const maxPerIndustry = options.maxPerIndustry === undefined
+      ? DEFAULT_MAX_PER_INDUSTRY
+      : clamp(Number(options.maxPerIndustry) || 0, 0, 20);
     const { prepared, benchmark, benchmarkRaw } = await this.technical.loaded();
     const asOf = benchmarkRaw && benchmarkRaw.bars.length
       ? benchmarkRaw.bars[benchmarkRaw.bars.length - 1][0]
       : (this.history.meta && this.history.meta.asOf);
     const asOfIndex = benchmark ? benchmark.dateMap.get(asOf) : null;
+    const regime = computeRegimeExposure(benchmark, asOfIndex != null ? asOfIndex : (benchmark ? benchmark.closes.length - 1 : -1));
     const candidates = [];
     for (const p of prepared) {
       const i = p.n - 1;
@@ -102,7 +208,7 @@ class MlStrategy {
       candidates.push({ p, i, raw, prediction });
     }
     const ranks = percentile(candidates.map((c) => c.prediction));
-    const picks = candidates.map((c, idx) => {
+    const allSorted = candidates.map((c, idx) => {
       const raw = c.raw;
       const tags = [];
       if (raw.breakout20 > 0) tags.push('20日突破');
@@ -146,13 +252,23 @@ class MlStrategy {
         tags: tags.slice(0, 4),
         reason: reasons.slice(0, 3).join(' · ') || '模型综合排序靠前'
       };
-    }).sort((a, b) => b.prediction - a.prediction).map((item, index) => ({ ...item, rank: index + 1 }));
+    }).sort((a, b) => b.prediction - a.prediction);
+
+    const { selected, droppedByCap } = selectWithIndustryCap(allSorted, limit, maxPerIndustry, (item) => item.industry);
+    const picks = selected.map((item, index) => ({ ...item, rank: index + 1 }));
+    const industrySummary = summarizeIndustries(picks, (item) => item.industry);
 
     return {
       asOf,
       universe: prepared.length,
-      candidateCount: picks.length,
-      picks: picks.slice(0, limit),
+      candidateCount: allSorted.length,
+      picks,
+      riskControl: {
+        maxPerIndustry,
+        droppedByCap,
+        industrySummary,
+        regime
+      },
       model: {
         version: model.version,
         algorithm: model.metrics.algorithm,
@@ -174,14 +290,8 @@ class MlStrategy {
     };
   }
 
-  async backtest(options = {}) {
-    const model = this.getModel();
-    const rebalanceDays = clamp(Number(options.rebalanceDays) || 10, 5, 20);
-    const topN = clamp(Number(options.topN) || 20, 5, 50);
-    const cost = Number.isFinite(Number(options.costPct)) ? Number(options.costPct) / 100 : 0.0015;
-    const minAmount = Number(options.minAmount) || 5e7;
-    const { prepared, benchmark } = await this.technical.loaded();
-    if (!benchmark || benchmark.bars.length < 160) throw new Error('基准指数历史不足');
+  _runBacktestPass(prepared, benchmark, model, params) {
+    const { rebalanceDays, topN, cost, minAmount, maxPerIndustry, regimeScale } = params;
     const dates = benchmark.dates;
     const testStartIndex = dates.findIndex((date) => date >= model.metrics.testStart);
     if (testStartIndex < 0) throw new Error('模型测试区间不在历史库内');
@@ -193,6 +303,10 @@ class MlStrategy {
     let wins = 0;
     let periods = 0;
     let fillsTotal = 0;
+    let exposureSum = 0;
+    let turnoverSum = 0;
+    let maxIndustrySharePeak = 0;
+    let prevWeights = new Map();
     const periodReturns = [];
     const benchReturns = [];
 
@@ -202,6 +316,10 @@ class MlStrategy {
       const exitIdx = signalIdx + rebalanceDays + 1;
       const entryDate = dates[entryIdx];
       const exitDate = dates[exitIdx];
+      const regime = regimeScale
+        ? computeRegimeExposure(benchmark, signalIdx)
+        : { exposure: 1, key: 'normal', label: '无择时满仓' };
+
       const candidates = [];
       for (const p of prepared) {
         const idx = findBarIndex(p.dates, signalDate);
@@ -210,7 +328,9 @@ class MlStrategy {
         if (!raw || raw.limitUp || raw.amount < minAmount || raw.close < 2) continue;
         candidates.push({ p, i: idx, raw, prediction: predict(model, raw) });
       }
-      const ranked = candidates.sort((a, b) => b.prediction - a.prediction).slice(0, topN);
+      const sorted = candidates.sort((a, b) => b.prediction - a.prediction);
+      const { selected: ranked } = selectWithIndustryCap(sorted, topN, maxPerIndustry, (c) => c.p.meta.industry);
+
       const fills = [];
       for (const candidate of ranked) {
         const p = candidate.p;
@@ -224,17 +344,45 @@ class MlStrategy {
         const prevClose = p.closes[entryBarIdx - 1];
         const limit = p.meta.limitPct || 10;
         if (prevClose && entryOpen >= prevClose * (1 + limit / 100 - 0.003)) continue;
-        fills.push({ code: candidate.p.meta.code, ret: exitOpen / entryOpen - 1 });
+        fills.push({
+          code: p.meta.code,
+          industry: p.meta.industry || '其他',
+          ret: exitOpen / entryOpen - 1
+        });
       }
-      const gross = fills.length ? fills.reduce((sum, item) => sum + item.ret, 0) / fills.length : 0;
-      const net = fills.length ? gross - cost : 0;
+
+      const activeExposure = fills.length ? regime.exposure : 0;
+      const currWeights = new Map();
+      if (fills.length && activeExposure > 0) {
+        const w = activeExposure / fills.length;
+        for (const item of fills) currWeights.set(item.code, w);
+        const indSummary = summarizeIndustries(fills, (item) => item.industry);
+        if (indSummary.maxShare > maxIndustrySharePeak) maxIndustrySharePeak = indSummary.maxShare;
+      }
+
+      const allCodes = new Set([...prevWeights.keys(), ...currWeights.keys()]);
+      let absDiff = 0;
+      for (const code of allCodes) {
+        absDiff += Math.abs((currWeights.get(code) || 0) - (prevWeights.get(code) || 0));
+      }
+      const oneWayTurnover = periods === 0 ? activeExposure : absDiff / 2;
+      prevWeights = currWeights;
+
+      const grossStock = fills.length ? fills.reduce((sum, item) => sum + item.ret, 0) / fills.length : 0;
+      const gross = activeExposure * grossStock;
+      // 沿用双边成本口径：按当期有效仓位扣除双边成本，保守反映交易摩擦。
+      const periodCost = activeExposure * cost;
+      const net = fills.length ? gross - periodCost : 0;
       const benchRet = benchmark.opens[entryIdx] && benchmark.opens[exitIdx]
         ? benchmark.opens[exitIdx] / benchmark.opens[entryIdx] - 1
         : 0;
+
       value *= 1 + net;
       benchmarkValue *= 1 + benchRet;
       periods += 1;
       fillsTotal += fills.length;
+      exposureSum += activeExposure;
+      turnoverSum += oneWayTurnover;
       if (net > 0) wins += 1;
       periodReturns.push(net);
       benchReturns.push(benchRet);
@@ -244,7 +392,8 @@ class MlStrategy {
         benchmark: Number(benchmarkValue.toFixed(4)),
         periodReturn: Number((net * 100).toFixed(2)),
         benchReturn: Number((benchRet * 100).toFixed(2)),
-        holdings: fills.length
+        holdings: fills.length,
+        exposure: Number((activeExposure * 100).toFixed(0))
       });
       trades.push({
         signalDate,
@@ -252,6 +401,8 @@ class MlStrategy {
         exitDate,
         selected: ranked.length,
         filled: fills.length,
+        exposure: Number((activeExposure * 100).toFixed(0)),
+        regime: regime.key,
         netReturn: Number((net * 100).toFixed(2)),
         benchReturn: Number((benchRet * 100).toFixed(2))
       });
@@ -268,35 +419,115 @@ class MlStrategy {
       peak = Math.max(peak, point.value);
       maxDrawdown = Math.min(maxDrawdown, point.value / peak - 1);
     }
+    const annualized = (Math.pow(value, 1 / years) - 1) * 100;
+    const maxDrawdownPct = maxDrawdown * 100;
+    const calmar = maxDrawdownPct < -0.01 ? annualized / Math.abs(maxDrawdownPct) : 0;
+
     return {
-      config: { rebalanceDays, topN, costPct: cost * 100, minAmount },
-      asOf: dates[dates.length - 1],
       startDate: equity[0] && equity[0].date,
       endDate: equity[equity.length - 1] && equity[equity.length - 1].date,
-      universe: prepared.length,
       metrics: {
         periods,
         totalReturn: Number(((value - 1) * 100).toFixed(2)),
-        annualized: Number(((Math.pow(value, 1 / years) - 1) * 100).toFixed(2)),
+        annualized: Number(annualized.toFixed(2)),
         benchmarkReturn: Number(((benchmarkValue - 1) * 100).toFixed(2)),
         excessReturn: Number(((value - benchmarkValue) * 100).toFixed(2)),
         sharpe: Number((std > 0 ? (mean / std) * Math.sqrt(252 / rebalanceDays) : 0).toFixed(2)),
-        maxDrawdown: Number((maxDrawdown * 100).toFixed(2)),
+        calmar: Number(calmar.toFixed(2)),
+        maxDrawdown: Number(maxDrawdownPct.toFixed(2)),
         winRate: Number(((wins / periods) * 100).toFixed(1)),
+        avgExposure: Number(((exposureSum / periods) * 100).toFixed(1)),
+        avgTurnover: Number(((turnoverSum / periods) * 100).toFixed(1)),
+        maxIndustryShare: Number(maxIndustrySharePeak.toFixed(1)),
         totalFills: fillsTotal
       },
       equity,
-      trades: trades.slice(-30),
+      trades: trades.slice(-30)
+    };
+  }
+
+  async backtest(options = {}) {
+    const model = this.getModel();
+    const rebalanceDays = clamp(Number(options.rebalanceDays) || 10, 5, 20);
+    const topN = clamp(Number(options.topN) || 20, 5, 50);
+    const cost = Number.isFinite(Number(options.costPct)) ? Number(options.costPct) / 100 : 0.0015;
+    const minAmount = Number(options.minAmount) || 5e7;
+    const riskControl = options.riskControl !== false;
+    const maxPerIndustry = options.maxPerIndustry !== undefined
+      ? clamp(Number(options.maxPerIndustry) || 0, 0, 20)
+      : (riskControl ? DEFAULT_MAX_PER_INDUSTRY : 0);
+    const regimeScale = options.regimeScale !== undefined
+      ? Boolean(options.regimeScale)
+      : riskControl;
+    const compareBaseline = options.compareBaseline !== false;
+
+    const { prepared, benchmark } = await this.technical.loaded();
+    if (!benchmark || benchmark.bars.length < 160) throw new Error('基准指数历史不足');
+
+    const mainPass = this._runBacktestPass(prepared, benchmark, model, {
+      rebalanceDays,
+      topN,
+      cost,
+      minAmount,
+      maxPerIndustry,
+      regimeScale
+    });
+
+    let baseline = null;
+    if (compareBaseline && (maxPerIndustry > 0 || regimeScale)) {
+      const basePass = this._runBacktestPass(prepared, benchmark, model, {
+        rebalanceDays,
+        topN,
+        cost,
+        minAmount,
+        maxPerIndustry: 0,
+        regimeScale: false
+      });
+      baseline = {
+        metrics: basePass.metrics,
+        config: { maxPerIndustry: 0, regimeScale: false }
+      };
+    }
+
+    const dates = benchmark.dates;
+    return {
+      config: {
+        rebalanceDays,
+        topN,
+        costPct: cost * 100,
+        minAmount,
+        riskControl: maxPerIndustry > 0 || regimeScale,
+        maxPerIndustry,
+        regimeScale
+      },
+      asOf: dates[dates.length - 1],
+      startDate: mainPass.startDate,
+      endDate: mainPass.endDate,
+      universe: prepared.length,
+      metrics: mainPass.metrics,
+      baseline,
+      equity: mainPass.equity,
+      trades: mainPass.trades,
       model: model.metrics,
       warnings: [
         '当前模型：' + (model.metrics.algorithm === 'lightgbm' ? 'LightGBM 树模型' : 'Ridge 线性基线') +
           (model.metrics.label === 'industry_neutral' ? '，训练目标为行业中性超额' : '') + '。',
+        (maxPerIndustry > 0 || regimeScale)
+          ? '风控约束：' + (maxPerIndustry > 0 ? '单行业上限 ' + maxPerIndustry + ' 只' : '无行业上限') +
+            ' + ' + (regimeScale ? '中证 500 趋势/波动率动态控仓（仅用信号日及之前数据）' : '固定满仓') + '。'
+          : '当前为无风控约束基线（满仓且不限单行业数量）。',
         '训练/测试按时间切分，测试期从 ' + model.metrics.testStart + ' 开始；模型没有见过该区间数据。',
-        '股票池为当前成交额前 ' + prepared.length + ' 只，存在幸存者偏差。',
-        '开盘成交、双边 0.15% 成本、涨跌停近似处理，未模拟滑点冲击。'
+        '股票池为当前成交额前 ' + prepared.length + ' 只，存在幸存者偏差；开盘成交、双边 ' + (cost * 100).toFixed(2) + '% 成本。'
       ]
     };
   }
 }
 
-module.exports = { MlStrategy, loadModel, predict };
+module.exports = {
+  MlStrategy,
+  loadModel,
+  predict,
+  computeRegimeExposure,
+  selectWithIndustryCap,
+  summarizeIndustries
+};
