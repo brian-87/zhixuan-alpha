@@ -15,9 +15,18 @@
     "pack:mac:arm64": "bash scripts/package-macos.sh arm64",
     "pack:mac:x64": "bash scripts/package-macos.sh x64",
     "pack:win": "node scripts/package-windows.js",
-    "pack:win:arm64": "node scripts/package-windows.js arm64"
+    "pack:win:arm64": "node scripts/package-windows.js arm64",
+    "build:vendor": "node scripts/build-vendor.mjs"
   },
   "devDependencies": {
-    "electron": "33.4.11"
+    "dockview-core": "^8.11.0",
+    "echarts": "^6.1.0",
+    "electron": "33.4.11",
+    "esbuild": "^0.28.2",
+    "klinecharts": "^10.1.1",
+    "lightweight-charts": "^5.3.0",
+    "lucide": "^1.84.0",
+    "ninja-keys": "^1.2.2",
+    "tabulator-tables": "^6.7.1"
   }
 }

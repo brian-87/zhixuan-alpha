@@ -61,8 +61,92 @@ const state = {
   scored: null,
   computedAt: 0,
   profileKey: null,
-  regimeKey: null
+  regimeKey: null,
+  strategyIndex: null
 };
+
+async function getStrategyIndex() {
+  if (!historyService || !historyService.status().ready) return null;
+  const asOf = historyService.meta && historyService.meta.asOf;
+  if (state.strategyIndex && state.strategyIndex.asOf === asOf && Date.now() - state.strategyIndex.ts < 300000) {
+    return state.strategyIndex;
+  }
+  try {
+    const [techRes, mlRes] = await Promise.all([
+      technicalStrategy.latest(1000),
+      mlStrategy.latest(1000, { maxPerIndustry: 0 })
+    ]);
+    const techPicks = techRes.picks || [];
+    const mlPicks = mlRes.picks || [];
+    state.strategyIndex = {
+      asOf: mlRes.asOf || techRes.asOf || asOf,
+      ts: Date.now(),
+      techTotal: techPicks.length,
+      mlTotal: mlPicks.length,
+      techByCode: new Map(techPicks.map((item) => [item.code, item])),
+      mlByCode: new Map(mlPicks.map((item) => [item.code, item]))
+    };
+    return state.strategyIndex;
+  } catch {
+    return null;
+  }
+}
+
+function evaluateStockAlerts(stock, note, nlpItem) {
+  const alerts = [];
+  if (stock && Number.isFinite(stock.price) && note) {
+    if (Number.isFinite(note.alertHigh) && stock.price >= note.alertHigh) {
+      alerts.push({
+        type: 'price_high',
+        tone: 'up',
+        label: '触及上限 ≥ ¥' + note.alertHigh.toFixed(2)
+      });
+    }
+    if (Number.isFinite(note.alertLow) && stock.price <= note.alertLow) {
+      alerts.push({
+        type: 'price_low',
+        tone: 'down',
+        label: '触及下限 ≤ ¥' + note.alertLow.toFixed(2)
+      });
+    }
+  }
+  if (nlpItem && nlpItem.riskFlag) {
+    const vr = nlpItem.vetoReasons && nlpItem.vetoReasons[0];
+    const tag = vr && vr.tags && vr.tags[0] ? vr.tags[0] : '负面舆情';
+    alerts.push({
+      type: 'nlp_risk',
+      tone: 'risk',
+      label: '负面公告：' + tag,
+      title: vr ? vr.title : (nlpItem.reason || ''),
+      date: vr ? vr.date : ''
+    });
+  }
+  return alerts;
+}
+
+function buildWatchlistBundle(byCode = null) {
+  const meta = store.getWatchlistMeta();
+  const flat = [...new Set(meta.groups.flatMap((g) => g.codes))];
+  const alertsByCode = {};
+  let alertCount = 0;
+  for (const code of flat) {
+    const stock = byCode ? byCode.get(code) : null;
+    const note = meta.notes[code] || null;
+    const nlpItem = stock && nlpStrategy ? nlpStrategy.analyzeOne(stock) : null;
+    const alerts = evaluateStockAlerts(stock, note, nlpItem);
+    if (alerts.length) {
+      alertsByCode[code] = alerts;
+      alertCount += alerts.length;
+    }
+  }
+  return {
+    groups: meta.groups,
+    notes: meta.notes,
+    flat,
+    alertsByCode,
+    alertCount
+  };
+}
 
 function marketStatus(now = new Date()) {
   const parts = new Intl.DateTimeFormat('en-US', {
@@ -169,9 +253,16 @@ async function composeOverview(force = false) {
     })
   );
 
-  const watchlist = store.getWatchlist();
   const byCode = new Map(scored.map((stock) => [stock.code, stock]));
-  const watchCards = watchlist.map((code) => byCode.get(code)).filter(Boolean).map(compactStock);
+  const watchlistMeta = buildWatchlistBundle(byCode);
+  const watchCards = watchlistMeta.flat
+    .map((code) => byCode.get(code))
+    .filter(Boolean)
+    .map((stock) => ({
+      ...compactStock(stock),
+      alerts: watchlistMeta.alertsByCode[stock.code] || [],
+      note: watchlistMeta.notes[stock.code] || null
+    }));
 
   const topSectors = sectors.list.slice(0, 12);
   const coolSectors = sectors.list.slice(-4).reverse();
@@ -188,6 +279,7 @@ async function composeOverview(force = false) {
     coolSectors,
     picks: pickCards,
     watchlist: watchCards,
+    watchlistMeta,
     stats: {
       scanned: snapshot.stocks.length,
       totalAmount: breadth.totalAmount,
@@ -229,11 +321,20 @@ async function getDetail(code, force = false) {
   const { scored, industries } = getScored(snapshot, settings, regime, force);
   const stock = scored.find((item) => item.code === code);
   if (!stock) throw new Error('未找到股票 ' + code);
-  const [bars, indexBars] = await Promise.all([
+  const [bars, indexBars, stratIdx] = await Promise.all([
     market.getKline(stock.market, stock.code, 300),
-    market.getKline(1, '000001', 300, { key: 'index_000001_detail' })
+    market.getKline(1, '000001', 300, { key: 'index_000001_detail' }).catch(() => []),
+    getStrategyIndex()
   ]);
   const detail = engine.buildDetail(stock, bars, indexBars, { regime, industries, settings });
+  const techItem = stratIdx && stratIdx.techByCode.get(stock.code);
+  const mlItem = stratIdx && stratIdx.mlByCode.get(stock.code);
+  const nlpItem = nlpStrategy ? nlpStrategy.analyzeOne(stock) : null;
+  const watchMetaAll = store.getWatchlistMeta();
+  const groupIds = watchMetaAll.groups.filter((g) => g.codes.includes(stock.code)).map((g) => g.id);
+  const note = watchMetaAll.notes[stock.code] || null;
+  const alerts = evaluateStockAlerts(stock, note, nlpItem);
+
   return {
     stock,
     bars,
@@ -241,6 +342,49 @@ async function getDetail(code, force = false) {
     plan: detail.plan,
     narrative: detail.narrative,
     industry: detail.industry,
+    strategyContext: {
+      asOf: stratIdx ? stratIdx.asOf : null,
+      historyReady: Boolean(historyService && historyService.status().ready),
+      technical: techItem
+        ? {
+            rank: techItem.rank,
+            total: stratIdx.techTotal,
+            score: techItem.score,
+            tags: techItem.tags || [],
+            reason: techItem.reason || ''
+          }
+        : null,
+      ml: mlItem
+        ? {
+            rank: mlItem.rank,
+            total: stratIdx.mlTotal,
+            score: mlItem.score,
+            prediction: mlItem.prediction,
+            tags: mlItem.tags || [],
+            reason: mlItem.reason || ''
+          }
+        : null,
+      nlp: nlpItem
+        ? {
+            cached: true,
+            sentiment: nlpItem.sentiment,
+            materiality: nlpItem.materiality,
+            confidence: nlpItem.confidence,
+            categories: nlpItem.categories || [],
+            riskFlag: Boolean(nlpItem.riskFlag),
+            vetoReasons: nlpItem.vetoReasons || [],
+            tags: nlpItem.tags || [],
+            evidence: nlpItem.evidence || [],
+            articleCount: nlpItem.articleCount || 0,
+            reason: nlpItem.reason || ''
+          }
+        : { cached: false }
+    },
+    watchMeta: {
+      groupIds,
+      note,
+      alerts
+    },
     regime,
     profile: settings.riskProfile,
     updatedAt: Date.now(),
@@ -499,18 +643,18 @@ async function runSelfTest() {
 
       stage = 'screener';
       q('[data-view="screener"]').click();
-      await waitFor(() => qa('#screenerTable tbody tr').length > 0, 'screener rows');
-      out.screener = { rows: qa('#screenerTable tbody tr').length, result: txt('#resultBar') };
+      await waitFor(() => qa('#screenerTable .tabulator-row').length > 0, 'screener rows');
+      out.screener = { rows: qa('#screenerTable .tabulator-row').length, result: txt('#resultBar') };
 
       stage = 'screener-filter';
       const filterInput = q('#screenerSearch');
       filterInput.value = '600519';
       filterInput.dispatchEvent(new Event('input', { bubbles: true }));
       await sleep(700);
-      out.filter = { rows: qa('#screenerTable tbody tr').length, first: txt('#screenerTable tbody tr') };
+      out.filter = { rows: qa('#screenerTable .tabulator-row').length, first: txt('#screenerTable .tabulator-row') };
 
       stage = 'detail';
-      q('#screenerTable tbody tr').click();
+      q('#screenerTable .tabulator-row').click();
       await waitFor(() => location.hash === '#/stock/600519' && q('#mainChart') && window.__APP_READY_ROUTE__ === location.hash, 'detail ready');
       await sleep(400);
       out.detail = { title: txt('.stock-id h2'), score: txt('.ring-inner b'), narrative: qa('.narr-block').length, plan: Boolean(q('.plan-panel')) };
@@ -618,6 +762,7 @@ function makeMenu() {
         { type: 'separator' },
         { label: '市场概览', accelerator: 'CmdOrCtrl+3', click: () => sendMenuCommand('route:#/dashboard') },
         { label: 'AI 选股', accelerator: 'CmdOrCtrl+1', click: () => sendMenuCommand('route:#/screener') },
+        { label: '分屏工作台', accelerator: 'CmdOrCtrl+6', click: () => sendMenuCommand('route:#/workspace') },
         { label: '我的自选', accelerator: 'CmdOrCtrl+2', click: () => sendMenuCommand('route:#/watchlist') },
         { label: '策略中心 · 共振合成', accelerator: 'CmdOrCtrl+4', click: () => sendMenuCommand('route:#/strategies/resonance') },
         { label: '策略中心 · 信号跟踪', accelerator: 'CmdOrCtrl+5', click: () => sendMenuCommand('route:#/strategies/tracker') }
@@ -667,6 +812,7 @@ function registerIpc() {
         }
       },
       watchlist: store.getWatchlist(),
+      watchlistMeta: buildWatchlistBundle(null),
       profiles: engine.PROFILES,
       status: marketStatus()
     };
@@ -774,12 +920,63 @@ function registerIpc() {
 
   ipcMain.handle('stock:detail', async (_event, payload = {}) => getDetail(payload.code, Boolean(payload.force)));
 
+  ipcMain.handle('stock:fetch-news', async (_event, payload = {}) => {
+    const code = String(payload.code || '').trim();
+    const name = String(payload.name || '').trim();
+    if (!/^\d{6}$/.test(code)) throw new Error('股票代码无效');
+    await newsService.getStock(code, name || code, { force: true });
+    const stock = (state.scored && state.scored.scored && state.scored.scored.find((s) => s.code === code)) || { code, name: name || code };
+    const nlpItem = nlpStrategy.analyzeOne(stock);
+    return nlpItem ? { cached: true, ...nlpItem } : { cached: true, sentiment: 0, evidence: [], categories: [], tags: [], riskFlag: false, vetoReasons: [], articleCount: 0, reason: '近期无明确公告/资讯' };
+  });
+
   ipcMain.handle('stock:search', async (_event, payload = {}) => market.search(payload.q, payload.limit || 8));
 
   ipcMain.handle('watchlist:set', async (_event, codes = []) => {
     const clean = store.setWatchlist(codes);
     if (state.overview) state.overview = null;
-    return { watchlist: clean };
+    const byCode = state.scored && state.scored.scored ? new Map(state.scored.scored.map((s) => [s.code, s])) : null;
+    return { watchlist: clean, watchlistMeta: buildWatchlistBundle(byCode) };
+  });
+
+  ipcMain.handle('watchlist:meta', async () => {
+    const byCode = state.scored && state.scored.scored ? new Map(state.scored.scored.map((s) => [s.code, s])) : null;
+    return buildWatchlistBundle(byCode);
+  });
+
+  ipcMain.handle('watchlist:group-create', async (_event, payload = {}) => {
+    const res = store.createWatchGroup(payload.name);
+    if (state.overview) state.overview = null;
+    const byCode = state.scored && state.scored.scored ? new Map(state.scored.scored.map((s) => [s.code, s])) : null;
+    return { groupId: res.groupId, watchlist: res.flat, watchlistMeta: buildWatchlistBundle(byCode) };
+  });
+
+  ipcMain.handle('watchlist:group-rename', async (_event, payload = {}) => {
+    const res = store.renameWatchGroup(payload.id, payload.name);
+    if (state.overview) state.overview = null;
+    const byCode = state.scored && state.scored.scored ? new Map(state.scored.scored.map((s) => [s.code, s])) : null;
+    return { watchlist: res.flat, watchlistMeta: buildWatchlistBundle(byCode) };
+  });
+
+  ipcMain.handle('watchlist:group-delete', async (_event, payload = {}) => {
+    const res = store.deleteWatchGroup(payload.id);
+    if (state.overview) state.overview = null;
+    const byCode = state.scored && state.scored.scored ? new Map(state.scored.scored.map((s) => [s.code, s])) : null;
+    return { watchlist: res.flat, watchlistMeta: buildWatchlistBundle(byCode) };
+  });
+
+  ipcMain.handle('watchlist:set-stock-groups', async (_event, payload = {}) => {
+    const res = store.setStockGroups(payload.code, payload.groupIds || []);
+    if (state.overview) state.overview = null;
+    const byCode = state.scored && state.scored.scored ? new Map(state.scored.scored.map((s) => [s.code, s])) : null;
+    return { watchlist: res.flat, watchlistMeta: buildWatchlistBundle(byCode) };
+  });
+
+  ipcMain.handle('watchlist:save-note', async (_event, payload = {}) => {
+    const res = store.saveStockNote(payload.code, payload);
+    if (state.overview) state.overview = null;
+    const byCode = state.scored && state.scored.scored ? new Map(state.scored.scored.map((s) => [s.code, s])) : null;
+    return { watchlist: res.flat, watchlistMeta: buildWatchlistBundle(byCode) };
   });
 
   ipcMain.handle('settings:save', async (_event, patch = {}) => {

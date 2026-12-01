@@ -1,12 +1,26 @@
+import * as klinecharts from './vendor/klinecharts.esm.js';
+import {
+  createChart,
+  AreaSeries,
+  LineSeries,
+  ColorType,
+  LineStyle
+} from './vendor/lightweight-charts.esm.js';
+import echarts from './vendor/echarts.esm.js';
+
 const UP = '#ff6b81';
 const DOWN = '#35c98f';
 const GOLD = '#e8c37f';
 const BLUE = '#63a9ff';
 const VIOLET = '#a78bfa';
-const GRID = 'rgba(255,255,255,0.055)';
-const AXIS = '#5f6b80';
+const PINK = '#f472b6';
 
-function prepare(canvas) {
+const klineRegistry = new WeakMap();
+const lwcRegistry = new WeakMap();
+const echartsObservers = new WeakMap();
+
+function prepareSparkCanvas(canvas) {
+  if (!canvas || typeof canvas.getContext !== 'function') return null;
   const rect = canvas.getBoundingClientRect();
   if (rect.width < 4 || rect.height < 4) return null;
   const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
@@ -19,7 +33,7 @@ function prepare(canvas) {
 }
 
 export function drawSpark(canvas, data, color) {
-  const prepared = prepare(canvas);
+  const prepared = prepareSparkCanvas(canvas);
   if (!prepared || !Array.isArray(data) || data.length < 2) return;
   const { ctx, w, h } = prepared;
   const values = data.filter((v) => Number.isFinite(v));
@@ -37,8 +51,8 @@ export function drawSpark(canvas, data, color) {
   const stroke = color || (data[data.length - 1] >= data[0] ? UP : DOWN);
 
   const gradient = ctx.createLinearGradient(0, 0, 0, h);
-  gradient.addColorStop(0, stroke + '2e');
-  gradient.addColorStop(1, stroke + '00');
+  gradient.addColorStop(0, `${stroke}2e`);
+  gradient.addColorStop(1, `${stroke}00`);
   ctx.beginPath();
   let started = false;
   for (const point of pts) {
@@ -46,15 +60,13 @@ export function drawSpark(canvas, data, color) {
     if (!started) { ctx.moveTo(point.x, point.y); started = true; }
     else ctx.lineTo(point.x, point.y);
   }
-  const first = pts.find((point) => point.y != null);
-  const last = [...pts].reverse().find((point) => point.y != null);
-  if (first && last) {
-    ctx.lineTo(last.x, h);
-    ctx.lineTo(first.x, h);
-    ctx.closePath();
-    ctx.fillStyle = gradient;
-    ctx.fill();
-  }
+  const validPts = pts.filter((p) => p.y != null);
+  if (!validPts.length) return;
+  ctx.lineTo(validPts[validPts.length - 1].x, h);
+  ctx.lineTo(validPts[0].x, h);
+  ctx.closePath();
+  ctx.fillStyle = gradient;
+  ctx.fill();
 
   ctx.beginPath();
   started = false;
@@ -64,427 +76,557 @@ export function drawSpark(canvas, data, color) {
     else ctx.lineTo(point.x, point.y);
   }
   ctx.strokeStyle = stroke;
-  ctx.lineWidth = 1.4;
-  ctx.lineJoin = 'round';
+  ctx.lineWidth = 1.5;
   ctx.stroke();
+}
 
-  if (last) {
-    ctx.beginPath();
-    ctx.arc(last.x, last.y, 1.8, 0, Math.PI * 2);
-    ctx.fillStyle = stroke;
-    ctx.fill();
+export function disposeCandles(container) {
+  const el = typeof container === 'string' ? document.querySelector(container) : container;
+  if (!el) return;
+  const prev = klineRegistry.get(el);
+  if (prev) {
+    try { prev.observer?.disconnect(); } catch {}
+    try { klinecharts.dispose(el); } catch {}
+    klineRegistry.delete(el);
   }
 }
 
-function movingAverage(values, period) {
-  const out = new Array(values.length).fill(null);
-  let sum = 0;
-  for (let i = 0; i < values.length; i += 1) {
-    sum += values[i];
-    if (i >= period) sum -= values[i - period];
-    if (i >= period - 1) out[i] = sum / period;
+export function disposeEquityCurve(container) {
+  const el = typeof container === 'string' ? document.querySelector(container) : container;
+  if (!el) return;
+  const prev = lwcRegistry.get(el);
+  if (prev) {
+    try { prev.observer?.disconnect(); } catch {}
+    try { prev.chart?.remove(); } catch {}
+    lwcRegistry.delete(el);
   }
-  return out;
 }
 
-function drawLine(ctx, series, start, end, xOf, yOf, color, width) {
-  ctx.beginPath();
-  let started = false;
-  for (let i = start; i <= end; i += 1) {
-    const value = series[i];
-    if (!Number.isFinite(value)) continue;
-    const x = xOf(i);
-    const y = yOf(value);
-    if (!started) { ctx.moveTo(x, y); started = true; }
-    else ctx.lineTo(x, y);
+export function disposeEChart(container) {
+  const el = typeof container === 'string' ? document.querySelector(container) : container;
+  if (!el) return;
+  const obs = echartsObservers.get(el);
+  if (obs) {
+    try { obs.disconnect(); } catch {}
+    echartsObservers.delete(el);
   }
-  if (!started) return;
-  ctx.strokeStyle = color;
-  ctx.lineWidth = width || 1.1;
-  ctx.lineJoin = 'round';
-  ctx.globalAlpha = 0.9;
-  ctx.stroke();
-  ctx.globalAlpha = 1;
+  const inst = echarts.getInstanceByDom(el);
+  if (inst) {
+    try { inst.dispose(); } catch {}
+  }
 }
 
-export function drawCandles(canvas, bars, options = {}) {
-  const prepared = prepare(canvas);
-  if (!prepared || !Array.isArray(bars) || !bars.length) return null;
-  const { ctx, w, h } = prepared;
+function toKLineTimestamp(dateStr) {
+  if (typeof dateStr === 'number' && Number.isFinite(dateStr)) return dateStr;
+  const raw = String(dateStr || '').slice(0, 10);
+  const parsed = Date.parse(`${raw}T00:00:00+08:00`);
+  return Number.isFinite(parsed) ? parsed : Date.now();
+}
 
-  const count = Math.min(options.count || 120, bars.length);
-  const data = bars.slice(-count);
-  const pad = { top: 18, right: 62, bottom: 22, left: 8 };
-  const priceH = Math.max(120, h * 0.72);
-  const volTop = priceH + 24;
-  const volH = Math.max(28, h - volTop - pad.bottom);
-  const plotW = w - pad.left - pad.right;
-
-  let min = Infinity;
-  let max = -Infinity;
-  for (const bar of data) {
-    min = Math.min(min, bar.low);
-    max = Math.max(max, bar.high);
-  }
-  const ma5 = movingAverage(bars.map((b) => b.close), 5).slice(-count);
-  const ma20 = movingAverage(bars.map((b) => b.close), 20).slice(-count);
-  const ma60 = movingAverage(bars.map((b) => b.close), 60).slice(-count);
-  const series = [ma5, ma20, ma60];
-  for (const line of series) {
-    for (const value of line) {
-      if (Number.isFinite(value)) { min = Math.min(min, value); max = Math.max(max, value); }
-    }
-  }
-  const paddingY = (max - min) * 0.06 || 0.1;
-  min -= paddingY;
-  max += paddingY;
-  const span = max - min || 1;
-  const step = plotW / data.length;
-  const bodyW = Math.max(1.2, Math.min(7, step * 0.62));
-
-  const xOf = (i) => pad.left + (i + 0.5) * step;
-  const yOf = (price) => pad.top + (1 - (price - min) / span) * priceH;
-
-  function render(hover) {
-    ctx.clearRect(0, 0, w, h);
-
-    // horizontal grid + price axis
-    ctx.font = '9px "SF Mono", "Cascadia Mono", Consolas, monospace';
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'middle';
-    const lastCloseY = yOf(data[data.length - 1].close);
-    for (let i = 0; i <= 4; i += 1) {
-      const y = pad.top + (priceH / 4) * i;
-      ctx.beginPath();
-      ctx.moveTo(pad.left, y);
-      ctx.lineTo(w - pad.right, y);
-      ctx.strokeStyle = GRID;
-      ctx.lineWidth = 1;
-      ctx.stroke();
-      if (Math.abs(y - lastCloseY) < 9) continue;
-      const value = max - (span / 4) * i;
-      ctx.fillStyle = AXIS;
-      ctx.fillText(formatPrice(value), w - pad.right + 8, y);
-    }
-
-    // volume subtitle
-    ctx.fillStyle = 'rgba(255,255,255,0.025)';
-    ctx.fillRect(pad.left, volTop - 4, plotW, volH + 4);
-    let maxVol = 0;
-    for (const bar of data) maxVol = Math.max(maxVol, bar.volume);
-    if (maxVol > 0) {
-      data.forEach((bar, i) => {
-        const barH = (bar.volume / maxVol) * (volH - 2);
-        const x = xOf(i) - bodyW / 2;
-        ctx.fillStyle = bar.close >= bar.open ? 'rgba(255,107,129,0.42)' : 'rgba(53,201,143,0.42)';
-        ctx.fillRect(x, volTop + volH - barH, bodyW, barH);
-      });
-      ctx.fillStyle = AXIS;
-      ctx.textAlign = 'right';
-      ctx.fillText('VOL', w - pad.right - 4, volTop + 7);
-      ctx.textAlign = 'left';
-    }
-
-    // candles
-    data.forEach((bar, i) => {
-      const x = xOf(i);
-      const up = bar.close >= bar.open;
-      const color = up ? UP : DOWN;
-      const yHigh = yOf(bar.high);
-      const yLow = yOf(bar.low);
-      const yOpen = yOf(bar.open);
-      const yClose = yOf(bar.close);
-      ctx.strokeStyle = color;
-      ctx.lineWidth = 1;
-      ctx.globalAlpha = 0.9;
-      ctx.beginPath();
-      ctx.moveTo(x, yHigh);
-      ctx.lineTo(x, yLow);
-      ctx.stroke();
-
-      const top = Math.min(yOpen, yClose);
-      const height = Math.max(1, Math.abs(yClose - yOpen));
-      ctx.fillStyle = up ? 'rgba(255,107,129,0.82)' : 'rgba(53,201,143,0.82)';
-      ctx.fillRect(x - bodyW / 2, top, bodyW, height);
-      ctx.globalAlpha = 1;
-    });
-
-    // moving averages
-    drawLine(ctx, ma5, 0, data.length - 1, xOf, yOf, GOLD, 1.15);
-    drawLine(ctx, ma20, 0, data.length - 1, xOf, yOf, BLUE, 1.15);
-    drawLine(ctx, ma60, 0, data.length - 1, xOf, yOf, VIOLET, 1.15);
-
-    // last price marker
-    const lastBar = data[data.length - 1];
-    const lastY = yOf(lastBar.close);
-    const lastUp = lastBar.close >= (data[data.length - 2] || lastBar).close;
-    ctx.setLineDash([3, 4]);
-    ctx.beginPath();
-    ctx.moveTo(pad.left, lastY);
-    ctx.lineTo(w - pad.right, lastY);
-    ctx.strokeStyle = lastUp ? 'rgba(255,107,129,0.55)' : 'rgba(53,201,143,0.55)';
-    ctx.lineWidth = 1;
-    ctx.stroke();
-    ctx.setLineDash([]);
-    const label = formatPrice(lastBar.close);
-    ctx.font = '9px "SF Mono", "Cascadia Mono", Consolas, monospace';
-    const labelW = ctx.measureText(label).width + 10;
-    ctx.fillStyle = lastUp ? UP : DOWN;
-    ctx.fillRect(w - pad.right + 4, lastY - 8, labelW, 16);
-    ctx.fillStyle = '#10141c';
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(label, w - pad.right + 9, lastY + 0.5);
-
-    // x axis labels
-    ctx.fillStyle = AXIS;
-    ctx.textAlign = 'center';
-    ctx.font = '9px "SF Mono", "Cascadia Mono", Consolas, monospace';
-    const labelCount = Math.min(6, data.length);
-    for (let i = 0; i < labelCount; i += 1) {
-      const index = Math.round((i / (labelCount - 1)) * (data.length - 1));
-      const bar = data[index];
-      ctx.fillText(bar.date.slice(5), xOf(index), h - 8);
-    }
-
-    if (hover != null && hover >= 0 && hover < data.length) {
-      const bar = data[hover];
-      const x = xOf(hover);
-      ctx.setLineDash([2, 3]);
-      ctx.strokeStyle = 'rgba(255,255,255,0.22)';
-      ctx.beginPath();
-      ctx.moveTo(x, pad.top);
-      ctx.lineTo(x, volTop + volH);
-      ctx.stroke();
-      ctx.setLineDash([]);
-      const y = yOf(bar.close);
-      ctx.beginPath();
-      ctx.arc(x, y, 3, 0, Math.PI * 2);
-      ctx.fillStyle = GOLD;
-      ctx.fill();
-    }
-  }
-
-  render(null);
-
-  let frame = null;
-  const tip = options.tip;
-  const onMove = (event) => {
-    const rect = canvas.getBoundingClientRect();
-    const x = event.clientX - rect.left;
-    const index = Math.max(0, Math.min(data.length - 1, Math.floor((x - pad.left) / step)));
-    if (frame) cancelAnimationFrame(frame);
-    frame = requestAnimationFrame(() => render(index));
-    if (tip) {
-      const bar = data[index];
-      const up = bar.close >= bar.open;
-      const pct = bar.pct == null ? '' : (bar.pct >= 0 ? '+' : '') + bar.pct.toFixed(2) + '%';
-      const prev = index > 0 ? data[index - 1].close : bar.open;
-      const chg = ((bar.close - prev) / prev) * 100;
-      tip.innerHTML =
-        '<div style="color:#8d99ad;margin-bottom:3px">' + bar.date + '</div>' +
-        '开 <b>' + formatPrice(bar.open) + '</b>　收 <b class="' + (up ? 'up' : 'down') + '">' + formatPrice(bar.close) + '</b><br>' +
-        '高 <b>' + formatPrice(bar.high) + '</b>　低 <b>' + formatPrice(bar.low) + '</b><br>' +
-        '涨跌 <b class="' + (chg >= 0 ? 'up' : 'down') + '">' + (chg >= 0 ? '+' : '') + chg.toFixed(2) + '%</b><br>' +
-        '成交 <b>' + formatAmount(bar.amount) + '</b>';
-      tip.style.display = 'block';
-      const tw = tip.offsetWidth;
-      const th = tip.offsetHeight;
-      let left = x + 16;
-      if (left + tw > rect.width - 8) left = x - tw - 16;
-      let top = event.clientY - rect.top - th - 10;
-      if (top < 6) top = 6;
-      tip.style.left = left + 'px';
-      tip.style.top = top + 'px';
+function klineStyles() {
+  return {
+    grid: {
+      show: true,
+      horizontal: { show: true, size: 1, color: 'rgba(255, 255, 255, 0.055)', style: 'solid' },
+      vertical: { show: true, size: 1, color: 'rgba(255, 255, 255, 0.035)', style: 'dashed' }
+    },
+    candle: {
+      type: 'candle_solid',
+      bar: {
+        compareRule: 'current_open',
+        upColor: UP,
+        downColor: DOWN,
+        noChangeColor: '#7d8aa0',
+        upBorderColor: UP,
+        downBorderColor: DOWN,
+        noChangeBorderColor: '#7d8aa0',
+        upWickColor: UP,
+        downWickColor: DOWN,
+        noChangeWickColor: '#7d8aa0'
+      },
+      priceMark: {
+        show: true,
+        high: { show: true, color: '#8f9bb0', textSize: 10 },
+        low: { show: true, color: '#8f9bb0', textSize: 10 },
+        last: {
+          show: true,
+          upColor: UP,
+          downColor: DOWN,
+          noChangeColor: '#7d8aa0',
+          line: { show: true, style: 'dashed', size: 1 },
+          text: { show: true, size: 11, color: '#0b0f17', paddingLeft: 10, paddingRight: 10, paddingTop: 2, paddingBottom: 2, borderRadius: 3 }
+        }
+      },
+      tooltip: {
+        showRule: 'follow_cross',
+        showType: 'standard',
+        offsetTop: 6,
+        offsetLeft: 8,
+        title: { show: false },
+        legend: {
+          size: 11,
+          family: 'SF Mono, Consolas, monospace',
+          color: '#95a3b8',
+          marginRight: 10
+        }
+      }
+    },
+    indicator: {
+      ohlc: {
+        compareRule: 'current_open',
+        upColor: 'rgba(255, 107, 129, 0.72)',
+        downColor: 'rgba(53, 201, 143, 0.72)',
+        noChangeColor: '#7d8aa0'
+      },
+      bars: [{
+        style: 'fill',
+        borderSize: 1,
+        borderDashedValue: [2, 2],
+        upColor: 'rgba(255, 107, 129, 0.65)',
+        downColor: 'rgba(53, 201, 143, 0.65)',
+        noChangeColor: '#7d8aa0'
+      }],
+      lines: [
+        { style: 'solid', smooth: false, size: 1.3, color: GOLD },
+        { style: 'solid', smooth: false, size: 1.3, color: BLUE },
+        { style: 'solid', smooth: false, size: 1.3, color: VIOLET },
+        { style: 'solid', smooth: false, size: 1.3, color: PINK }
+      ],
+      tooltip: {
+        showRule: 'follow_cross',
+        showType: 'standard',
+        title: { show: true, showName: true, showParams: true, color: '#c4cddb', size: 11 },
+        legend: { size: 11, color: '#95a3b8' }
+      }
+    },
+    xAxis: {
+      axisLine: { show: true, color: 'rgba(255, 255, 255, 0.08)', size: 1 },
+      tickLine: { show: true, size: 1, length: 3, color: 'rgba(255, 255, 255, 0.08)' },
+      tickText: { show: true, color: '#7d8aa0', size: 11, family: 'SF Mono, Consolas, monospace' }
+    },
+    yAxis: {
+      axisLine: { show: true, color: 'rgba(255, 255, 255, 0.08)', size: 1 },
+      tickLine: { show: true, size: 1, length: 3, color: 'rgba(255, 255, 255, 0.08)' },
+      tickText: { show: true, color: '#7d8aa0', size: 11, family: 'SF Mono, Consolas, monospace' }
+    },
+    separator: {
+      size: 1,
+      color: 'rgba(255, 255, 255, 0.08)',
+      fill: true,
+      activeBackgroundColor: 'rgba(232, 195, 127, 0.22)'
+    },
+    crosshair: {
+      show: true,
+      horizontal: {
+        show: true,
+        line: { show: true, style: 'dashed', size: 1, color: 'rgba(232, 195, 127, 0.48)' },
+        text: { show: true, color: '#eef2f7', size: 11, backgroundColor: '#1a2232', borderColor: 'rgba(232, 195, 127, 0.4)', borderSize: 1, borderRadius: 4 }
+      },
+      vertical: {
+        show: true,
+        line: { show: true, style: 'dashed', size: 1, color: 'rgba(232, 195, 127, 0.48)' },
+        text: { show: true, color: '#eef2f7', size: 11, backgroundColor: '#1a2232', borderColor: 'rgba(232, 195, 127, 0.4)', borderSize: 1, borderRadius: 4 }
+      }
     }
   };
-  const onLeave = () => {
-    if (frame) cancelAnimationFrame(frame);
-    frame = requestAnimationFrame(() => render(null));
-    if (tip) tip.style.display = 'none';
-  };
-  canvas.onmousemove = onMove;
-  canvas.onmouseleave = onLeave;
+}
+
+export function drawCandles(container, bars, options = {}) {
+  const el = typeof container === 'string' ? document.querySelector(container) : container;
+  if (!el || !Array.isArray(bars) || !bars.length) return null;
+
+  disposeCandles(el);
+  el.innerHTML = '';
+
+  const chart = klinecharts.init(el, {
+    locale: 'zh-CN',
+    timezone: 'Asia/Shanghai',
+    styles: klineStyles()
+  });
+  if (!chart) return null;
+
+  const formatted = bars.map((bar) => ({
+    timestamp: toKLineTimestamp(bar.date),
+    open: Number(bar.open),
+    high: Number(bar.high),
+    low: Number(bar.low),
+    close: Number(bar.close),
+    volume: Number(bar.volume || 0),
+    turnover: Number(bar.amount || 0)
+  }));
+
+  chart.setDataLoader({
+    getBars: ({ type, callback }) => {
+      callback(type === 'init' ? formatted : [], false);
+    }
+  });
+  chart.setSymbol({
+    ticker: options.code || 'STOCK',
+    pricePrecision: 2,
+    volumePrecision: 0
+  });
+  chart.setPeriod({ span: 1, type: 'day' });
+
+  let currentMain = options.mainIndicator || 'MA';
+  let currentSub = options.subIndicator || 'VOL';
+  let currentCount = options.count || 120;
+
+  function applyMainIndicator(name) {
+    currentMain = name || 'NONE';
+    try { chart.removeIndicator({ paneId: 'candle_pane' }); } catch {}
+    if (currentMain && currentMain !== 'NONE') {
+      chart.createIndicator({ name: currentMain, paneId: 'candle_pane' }, false);
+    }
+  }
+
+  function applySubIndicator(name) {
+    currentSub = name || 'VOL';
+    try { chart.removeIndicator({ paneId: 'sub_pane' }); } catch {}
+    if (currentSub && currentSub !== 'NONE') {
+      chart.createIndicator({ name: currentSub, paneId: 'sub_pane' }, false);
+      try { chart.setPaneOptions({ id: 'sub_pane', height: 92 }); } catch {}
+    }
+  }
+
+  function setVisibleCount(count) {
+    currentCount = Math.max(20, Math.min(bars.length, Number(count) || 120));
+    const plotW = Math.max(240, (el.clientWidth || 720) - 72);
+    const barSpace = Math.max(3, Math.min(18, plotW / currentCount));
+    chart.setBarSpace(barSpace);
+    chart.scrollToRealTime(0);
+  }
+
+  applyMainIndicator(currentMain);
+  applySubIndicator(currentSub);
+  try {
+    chart.overrideYAxis({ paneId: 'candle_pane', gap: { top: 0.16, bottom: 0.08 } });
+  } catch {}
+  setVisibleCount(currentCount);
+
+  const observer = new ResizeObserver(() => {
+    try { chart.resize(); } catch {}
+  });
+  observer.observe(el);
+
+  const entry = { chart, observer };
+  klineRegistry.set(el, entry);
 
   return {
-    redraw: () => drawCandles(canvas, bars, options)
+    chart,
+    setMainIndicator: applyMainIndicator,
+    setSubIndicator: applySubIndicator,
+    setVisibleCount,
+    resize: () => { try { chart.resize(); } catch {} },
+    dispose: () => disposeCandles(el)
   };
 }
 
-export function drawRadar(canvas, factors) {
-  const prepared = prepare(canvas);
-  if (!prepared) return;
-  const { ctx, w, h } = prepared;
+export function drawRadar(container, factors = {}) {
+  const el = typeof container === 'string' ? document.querySelector(container) : container;
+  if (!el) return null;
+
+  disposeEChart(el);
+  if (el.clientWidth < 10 || el.clientHeight < 10) return null;
+
   const items = [
-    { label: '趋势', value: factors.trend },
-    { label: '估值', value: factors.value },
-    { label: '质量', value: factors.quality },
-    { label: '资金', value: factors.flow },
-    { label: '流动', value: factors.liquidity },
-    { label: '风控', value: factors.risk }
+    { name: '趋势', max: 100, val: Math.round(Number(factors.trend) || 0) },
+    { name: '估值', max: 100, val: Math.round(Number(factors.value) || 0) },
+    { name: '质量', max: 100, val: Math.round(Number(factors.quality) || 0) },
+    { name: '资金', max: 100, val: Math.round(Number(factors.flow) || 0) },
+    { name: '流动', max: 100, val: Math.round(Number(factors.liquidity) || 0) },
+    { name: '风控', max: 100, val: Math.round(Number(factors.risk) || 0) }
   ];
-  const cx = w / 2;
-  const cy = h / 2 + 2;
-  const radius = Math.min(w, h) * 0.34;
-  const count = items.length;
-  const angleOf = (i) => -Math.PI / 2 + (i / count) * Math.PI * 2;
 
-  for (let ring = 1; ring <= 4; ring += 1) {
-    ctx.beginPath();
-    for (let i = 0; i < count; i += 1) {
-      const angle = angleOf(i);
-      const r = (radius * ring) / 4;
-      const x = cx + Math.cos(angle) * r;
-      const y = cy + Math.sin(angle) * r;
-      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  const chart = echarts.init(el, null, { renderer: 'canvas' });
+  chart.setOption({
+    backgroundColor: 'transparent',
+    tooltip: {
+      trigger: 'item',
+      confine: true,
+      backgroundColor: 'rgba(13, 18, 28, 0.96)',
+      borderColor: 'rgba(232, 195, 127, 0.35)',
+      textStyle: { color: '#eef2f7', fontSize: 12 },
+      formatter: () => items
+        .map((item) => `<div style="display:flex;justify-content:space-between;gap:16px"><span>${item.name}</span><strong style="color:${GOLD}">${item.val}</strong></div>`)
+        .join('')
+    },
+    radar: {
+      radius: '64%',
+      center: ['50%', '52%'],
+      splitNumber: 4,
+      indicator: items.map((item) => ({ name: item.name, max: item.max })),
+      axisName: {
+        color: '#9aa7bc',
+        fontSize: 11,
+        fontWeight: 500
+      },
+      axisNameGap: 10,
+      splitArea: {
+        areaStyle: {
+          color: ['rgba(255,255,255,0.01)', 'rgba(255,255,255,0.028)']
+        }
+      },
+      splitLine: {
+        lineStyle: { color: 'rgba(255,255,255,0.08)' }
+      },
+      axisLine: {
+        lineStyle: { color: 'rgba(255,255,255,0.08)' }
+      }
+    },
+    series: [{
+      type: 'radar',
+      symbol: 'circle',
+      symbolSize: 5,
+      itemStyle: { color: GOLD },
+      lineStyle: { color: GOLD, width: 1.8 },
+      areaStyle: { color: 'rgba(232, 195, 127, 0.22)' },
+      data: [{ value: items.map((i) => i.val), name: '六维因子分' }]
+    }]
+  });
+
+  const observer = new ResizeObserver(() => {
+    try { chart.resize(); } catch {}
+  });
+  observer.observe(el);
+  echartsObservers.set(el, observer);
+  return chart;
+}
+
+function treemapTileColor(pct) {
+  if (!Number.isFinite(pct)) return '#253045';
+  if (pct >= 3) return '#b83248';
+  if (pct >= 1.2) return '#8d293a';
+  if (pct > 0) return '#592331';
+  if (pct === 0) return '#253045';
+  if (pct <= -3) return '#157d61';
+  if (pct <= -1.2) return '#1a614e';
+  return '#1b443b';
+}
+
+export function drawSectorTreemap(container, sectors, onSelectSector) {
+  const el = typeof container === 'string' ? document.querySelector(container) : container;
+  if (!el || !Array.isArray(sectors) || !sectors.length) return null;
+
+  disposeEChart(el);
+  if (el.clientWidth < 10 || el.clientHeight < 10) return null;
+
+  const chart = echarts.init(el, null, { renderer: 'canvas' });
+  const data = sectors.slice(0, 12).map((sector) => ({
+    name: sector.name,
+    value: Math.max(2, Number(sector.up || 0) + Number(sector.down || 0) || Math.round(Math.abs(sector.pct || 0) * 10 + 4)),
+    sector,
+    itemStyle: {
+      color: treemapTileColor(sector.pct),
+      borderColor: '#0c111b',
+      borderWidth: 2,
+      gapWidth: 2
     }
-    ctx.closePath();
-    ctx.strokeStyle = ring === 4 ? 'rgba(255,255,255,0.1)' : 'rgba(255,255,255,0.045)';
-    ctx.lineWidth = 1;
-    ctx.stroke();
-  }
-  for (let i = 0; i < count; i += 1) {
-    const angle = angleOf(i);
-    ctx.beginPath();
-    ctx.moveTo(cx, cy);
-    ctx.lineTo(cx + Math.cos(angle) * radius, cy + Math.sin(angle) * radius);
-    ctx.strokeStyle = 'rgba(255,255,255,0.05)';
-    ctx.stroke();
-  }
+  }));
 
-  ctx.beginPath();
-  items.forEach((item, i) => {
-    const angle = angleOf(i);
-    const r = (radius * Math.max(0, Math.min(100, item.value || 0))) / 100;
-    const x = cx + Math.cos(angle) * r;
-    const y = cy + Math.sin(angle) * r;
-    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  chart.setOption({
+    backgroundColor: 'transparent',
+    tooltip: {
+      confine: true,
+      backgroundColor: 'rgba(12, 16, 25, 0.96)',
+      borderColor: 'rgba(232, 195, 127, 0.32)',
+      textStyle: { color: '#eef2f7', fontSize: 12 },
+      formatter: (params) => {
+        const s = params?.data?.sector;
+        if (!s) return '';
+        const pct = Number(s.pct || 0);
+        const pctText = `${pct > 0 ? '+' : ''}${pct.toFixed(2)}%`;
+        const pctColor = pct >= 0 ? UP : DOWN;
+        const inflow = Number(s.inflow || 0);
+        const inflowText = `${inflow >= 0 ? '+' : ''}${(inflow / 1e8).toFixed(1)}亿`;
+        const leader = s.leader ? `${s.leader.name} (${s.leader.pct >= 0 ? '+' : ''}${Number(s.leader.pct || 0).toFixed(2)}%)` : '—';
+        return [
+          `<div style="font-weight:600;margin-bottom:4px">${s.name} <span style="color:${pctColor}">${pctText}</span></div>`,
+          `<div style="color:#9aa7bc">涨跌家数：${s.up || 0} 涨 / ${s.down || 0} 跌</div>`,
+          `<div style="color:#9aa7bc">净流向：${inflowText} · 均分：${Math.round(s.avgScore || 0)}</div>`,
+          `<div style="color:#9aa7bc">领涨：${leader}</div>`
+        ].join('');
+      }
+    },
+    series: [{
+      type: 'treemap',
+      left: 0,
+      top: 0,
+      right: 0,
+      bottom: 0,
+      roam: false,
+      nodeClick: false,
+      breadcrumb: { show: false },
+      label: {
+        show: true,
+        position: 'inside',
+        formatter: (params) => {
+          const s = params?.data?.sector;
+          if (!s) return params.name;
+          const pct = Number(s.pct || 0);
+          return `{name|${s.name}}\n{pct|${pct > 0 ? '+' : ''}${pct.toFixed(2)}%}`;
+        },
+        rich: {
+          name: {
+            color: '#f4f7fc',
+            fontSize: 12,
+            fontWeight: 600,
+            lineHeight: 17
+          },
+          pct: {
+            color: 'rgba(244, 247, 252, 0.88)',
+            fontSize: 11,
+            fontFamily: 'SF Mono, Consolas, monospace',
+            lineHeight: 16
+          }
+        }
+      },
+      data
+    }]
   });
-  ctx.closePath();
-  const fill = ctx.createRadialGradient(cx, cy, 4, cx, cy, radius);
-  fill.addColorStop(0, 'rgba(232,195,127,0.26)');
-  fill.addColorStop(1, 'rgba(232,195,127,0.07)');
-  ctx.fillStyle = fill;
-  ctx.fill();
-  ctx.strokeStyle = 'rgba(232,195,127,0.75)';
-  ctx.lineWidth = 1.2;
-  ctx.stroke();
 
-  items.forEach((item, i) => {
-    const angle = angleOf(i);
-    const x = cx + Math.cos(angle) * (radius + 17);
-    const y = cy + Math.sin(angle) * (radius + 17);
-    ctx.beginPath();
-    ctx.arc(cx + Math.cos(angle) * radius * (Math.max(0, Math.min(100, item.value || 0)) / 100), cy + Math.sin(angle) * radius * (Math.max(0, Math.min(100, item.value || 0)) / 100), 2, 0, Math.PI * 2);
-    ctx.fillStyle = GOLD;
-    ctx.fill();
-    ctx.fillStyle = '#7f8ca2';
-    ctx.font = '9px "PingFang SC", "Microsoft YaHei UI", "Segoe UI", sans-serif';
-    ctx.textAlign = Math.abs(Math.cos(angle)) < 0.2 ? 'center' : Math.cos(angle) > 0 ? 'left' : 'right';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(item.label, x, y);
-  });
-}
-
-export function drawEquityCurve(canvas, points, options = {}) {
-  const prepared = prepare(canvas);
-  if (!prepared || !Array.isArray(points) || points.length < 2) return;
-  const { ctx, w, h } = prepared;
-  const pad = { top: 14, right: 46, bottom: 20, left: 8 };
-  const plotW = w - pad.left - pad.right;
-  const plotH = h - pad.top - pad.bottom;
-  const values = [];
-  for (const point of points) {
-    if (Number.isFinite(point.value)) values.push(point.value);
-    if (Number.isFinite(point.benchmark)) values.push(point.benchmark);
-  }
-  if (!values.length) return;
-  let min = Math.min(...values);
-  let max = Math.max(...values);
-  const span = max - min || 0.1;
-  min -= span * 0.08;
-  max += span * 0.08;
-  const range = max - min || 0.1;
-  const step = plotW / (points.length - 1);
-  const xOf = (i) => pad.left + i * step;
-  const yOf = (v) => pad.top + (1 - (v - min) / range) * plotH;
-
-  ctx.font = '9px "SF Mono", "Cascadia Mono", Consolas, monospace';
-  ctx.textAlign = 'left';
-  ctx.textBaseline = 'middle';
-  for (let i = 0; i <= 3; i += 1) {
-    const y = pad.top + (plotH / 3) * i;
-    ctx.beginPath();
-    ctx.moveTo(pad.left, y);
-    ctx.lineTo(w - pad.right, y);
-    ctx.strokeStyle = GRID;
-    ctx.lineWidth = 1;
-    ctx.stroke();
-    const value = max - (range / 3) * i;
-    ctx.fillStyle = AXIS;
-    ctx.fillText(value.toFixed(2), w - pad.right + 8, y);
-  }
-
-  const gradient = ctx.createLinearGradient(0, pad.top, 0, pad.top + plotH);
-  gradient.addColorStop(0, 'rgba(232,195,127,0.22)');
-  gradient.addColorStop(1, 'rgba(232,195,127,0)');
-  ctx.beginPath();
-  points.forEach((point, i) => {
-    const y = yOf(point.value);
-    if (i === 0) ctx.moveTo(xOf(i), y); else ctx.lineTo(xOf(i), y);
-  });
-  ctx.lineTo(xOf(points.length - 1), pad.top + plotH);
-  ctx.lineTo(xOf(0), pad.top + plotH);
-  ctx.closePath();
-  ctx.fillStyle = gradient;
-  ctx.fill();
-
-  const drawSeries = (key, color, width, dash) => {
-    ctx.beginPath();
-    let started = false;
-    points.forEach((point, i) => {
-      if (!Number.isFinite(point[key])) return;
-      const x = xOf(i);
-      const y = yOf(point[key]);
-      if (!started) { ctx.moveTo(x, y); started = true; }
-      else ctx.lineTo(x, y);
+  if (typeof onSelectSector === 'function') {
+    chart.on('click', (params) => {
+      const name = params?.data?.sector?.name || params?.name;
+      if (name) onSelectSector(name);
     });
-    if (!started) return;
-    ctx.strokeStyle = color;
-    ctx.lineWidth = width;
-    ctx.setLineDash(dash || []);
-    ctx.stroke();
-    ctx.setLineDash([]);
-  };
-  if (options.benchmark !== false) drawSeries('benchmark', 'rgba(99,169,255,0.7)', 1.1, [3, 3]);
-  drawSeries('value', GOLD, 1.7, []);
-
-  const last = points[points.length - 1];
-  const lastY = yOf(last.value);
-  ctx.beginPath();
-  ctx.arc(xOf(points.length - 1), lastY, 2.2, 0, Math.PI * 2);
-  ctx.fillStyle = GOLD;
-  ctx.fill();
-
-  ctx.fillStyle = AXIS;
-  ctx.textAlign = 'center';
-  const labels = Math.min(4, points.length);
-  for (let i = 0; i < labels; i += 1) {
-    const idx = Math.round((i / Math.max(1, labels - 1)) * (points.length - 1));
-    ctx.fillText(String(points[idx].date || '').slice(2, 7), xOf(idx), h - 7);
   }
+
+  const observer = new ResizeObserver(() => {
+    try { chart.resize(); } catch {}
+  });
+  observer.observe(el);
+  echartsObservers.set(el, observer);
+  return chart;
 }
 
-function formatPrice(value) {
-  if (!Number.isFinite(value)) return '--';
-  if (Math.abs(value) >= 1000) return value.toFixed(2);
-  if (Math.abs(value) >= 100) return value.toFixed(2);
-  return value.toFixed(2);
-}
+export function drawEquityCurve(container, points, options = {}) {
+  const el = typeof container === 'string' ? document.querySelector(container) : container;
+  if (!el || !Array.isArray(points) || points.length < 2) return null;
 
-function formatAmount(value) {
-  if (!Number.isFinite(value)) return '--';
-  if (value >= 1e8) return (value / 1e8).toFixed(2) + ' 亿';
-  if (value >= 1e4) return (value / 1e4).toFixed(1) + ' 万';
-  return value.toFixed(0);
+  disposeEquityCurve(el);
+  el.innerHTML = '';
+
+  const deduped = [];
+  const seenDates = new Set();
+  const sorted = [...points].sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
+  for (const p of sorted) {
+    const time = String(p.date || '').slice(0, 10);
+    if (!time || seenDates.has(time) || !Number.isFinite(Number(p.value))) continue;
+    seenDates.add(time);
+    deduped.push({
+      time,
+      value: Number(p.value),
+      benchmark: Number.isFinite(Number(p.benchmark)) ? Number(p.benchmark) : null
+    });
+  }
+  if (deduped.length < 2) return null;
+
+  const wrapper = document.createElement('div');
+  wrapper.className = 'lw-wrap';
+  const legendEl = document.createElement('div');
+  legendEl.className = 'lw-legend';
+  const plotEl = document.createElement('div');
+  plotEl.className = 'lw-canvas';
+  wrapper.appendChild(legendEl);
+  wrapper.appendChild(plotEl);
+  el.appendChild(wrapper);
+
+  const height = Math.max(180, el.clientHeight || 220);
+  const chart = createChart(plotEl, {
+    width: Math.max(260, el.clientWidth || 560),
+    height,
+    layout: {
+      background: { type: ColorType.Solid, color: 'transparent' },
+      textColor: '#8693a8',
+      fontFamily: 'SF Mono, Consolas, monospace',
+      fontSize: 11,
+      attributionLogo: false
+    },
+    grid: {
+      vertLines: { color: 'rgba(255, 255, 255, 0.04)' },
+      horzLines: { color: 'rgba(255, 255, 255, 0.06)' }
+    },
+    rightPriceScale: {
+      borderColor: 'rgba(255, 255, 255, 0.08)',
+      scaleMargins: { top: 0.14, bottom: 0.12 }
+    },
+    timeScale: {
+      borderColor: 'rgba(255, 255, 255, 0.08)',
+      timeVisible: false
+    },
+    crosshair: {
+      vertLine: { color: 'rgba(232, 195, 127, 0.45)', labelBackgroundColor: '#1a2232' },
+      horzLine: { color: 'rgba(232, 195, 127, 0.45)', labelBackgroundColor: '#1a2232' }
+    }
+  });
+
+  const hasBenchmark = options.benchmark !== false && deduped.some((p) => p.benchmark != null);
+  let benchSeries = null;
+  if (hasBenchmark) {
+    benchSeries = chart.addSeries(LineSeries, {
+      color: 'rgba(99, 169, 255, 0.78)',
+      lineWidth: 1.5,
+      lineStyle: LineStyle.Dashed,
+      priceLineVisible: false,
+      lastValueVisible: true
+    });
+    benchSeries.setData(
+      deduped.filter((p) => p.benchmark != null).map((p) => ({ time: p.time, value: p.benchmark }))
+    );
+  }
+
+  const strategySeries = chart.addSeries(AreaSeries, {
+    lineColor: GOLD,
+    topColor: 'rgba(232, 195, 127, 0.28)',
+    bottomColor: 'rgba(232, 195, 127, 0.01)',
+    lineWidth: 2,
+    priceLineVisible: true,
+    lastValueVisible: true
+  });
+  strategySeries.setData(deduped.map((p) => ({ time: p.time, value: p.value })));
+
+  const lastPt = deduped[deduped.length - 1];
+  const renderLegend = (dateStr, val, bench) => {
+    const retPct = ((val - 1) * 100);
+    const retText = `${retPct >= 0 ? '+' : ''}${retPct.toFixed(1)}%`;
+    const benchHtml = hasBenchmark && Number.isFinite(bench)
+      ? `<span class="lw-dot" style="background:${BLUE}"></span><span>基准 <b>${bench.toFixed(2)}</b></span>`
+      : '';
+    legendEl.innerHTML = `
+      <span>${dateStr}</span>
+      <span class="lw-dot" style="background:${GOLD}"></span>
+      <span>策略净值 <b style="color:${GOLD}">${val.toFixed(2)}</b> <em>(${retText})</em></span>
+      ${benchHtml}
+    `;
+  };
+  renderLegend(lastPt.time, lastPt.value, lastPt.benchmark);
+
+  chart.subscribeCrosshairMove((param) => {
+    if (!param || !param.time) {
+      renderLegend(lastPt.time, lastPt.value, lastPt.benchmark);
+      return;
+    }
+    const sData = param.seriesData.get(strategySeries);
+    const bData = benchSeries ? param.seriesData.get(benchSeries) : null;
+    if (sData && Number.isFinite(sData.value)) {
+      renderLegend(String(param.time), sData.value, bData?.value ?? null);
+    }
+  });
+
+  chart.timeScale().setVisibleLogicalRange({
+    from: -Math.max(2, Math.round(deduped.length * 0.035)),
+    to: deduped.length + 1
+  });
+
+  const observer = new ResizeObserver(() => {
+    const w = el.clientWidth;
+    const h = el.clientHeight || height;
+    if (w > 20 && h > 40) {
+      try { chart.applyOptions({ width: w, height: h }); } catch {}
+    }
+  });
+  observer.observe(el);
+
+  lwcRegistry.set(el, { chart, observer });
+  return chart;
 }

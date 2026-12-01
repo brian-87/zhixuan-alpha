@@ -2,9 +2,11 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:;" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:;" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>智选 Alpha</title>
+  <link rel="stylesheet" href="vendor/tabulator.css" />
+  <link rel="stylesheet" href="vendor/dockview.css" />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -52,6 +54,9 @@
           <button class="nav-item" data-view="screener">
             <svg class="ic"><use href="#i-sliders"/></svg><span>AI 选股</span><kbd>⌘1</kbd>
           </button>
+          <button class="nav-item" data-view="workspace">
+            <svg class="ic"><use href="#i-columns"/></svg><span>分屏工作台</span><kbd>⌘6</kbd>
+          </button>
           <div class="nav-group collapsed" data-nav-group="strategies">
             <button class="nav-item nav-parent" data-group-toggle="strategies" aria-expanded="false">
               <svg class="ic"><use href="#i-cpu"/></svg><span>策略中心</span><em>Beta</em>
@@ -70,8 +75,8 @@
               <svg class="ic"><use href="#i-star"/></svg><span>我的自选</span><em id="watchCount">0</em>
               <svg class="ic nav-caret"><use href="#i-chevron-down"/></svg>
             </button>
-            <div class="nav-sub">
-              <button class="nav-sub-item" data-view="watchlist"><i></i><span>默认自选池</span><em id="watchSubCount">0</em></button>
+            <div class="nav-sub" id="watchNavSub">
+              <button class="nav-sub-item" data-watch-group="default"><i></i><span>默认自选池</span><em id="watchSubCount">0</em></button>
             </div>
           </div>
         </nav>
@@ -134,6 +139,7 @@
   <div id="modalRoot"></div>
   <div id="toastRoot" class="toast-root"></div>
 
+  <ninja-keys id="cmdPalette" class="dark" placeholder="输入股票代码/名称，或执行快捷命令…" hideBreadcrumbs></ninja-keys>
   <script type="module" src="app.js"></script>
 </body>
 </html>

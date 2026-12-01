@@ -1,5 +1,7 @@
 'use strict';
 
+const fs = require('fs');
+const path = require('path');
 const { fetchJson, mapLimit } = require('./http');
 
 const FIELDS = [
@@ -139,19 +141,34 @@ class MarketService {
     this.onProgress({ phase: 'stocks', done, total: pages, label: '扫描全市场' });
 
     const pageNumbers = Array.from({ length: pages - 1 }, (_, i) => i + 2);
-    const rest = await mapLimit(pageNumbers, 8, async (pn) => {
+    const failedPages = [];
+    const rest = await mapLimit(pageNumbers, 5, async (pn) => {
       try {
         const payload = await this.fetchPage(pn);
         done += 1;
         this.onProgress({ phase: 'stocks', done, total: pages, label: '扫描全市场' });
-        return (payload && payload.data && payload.data.diff) || [];
+        const diff = (payload && payload.data && payload.data.diff) || [];
+        if (!diff.length) failedPages.push(pn);
+        return diff;
       } catch {
+        failedPages.push(pn);
         done += 1;
         this.onProgress({ phase: 'stocks', done, total: pages, label: '扫描全市场' });
         return [];
       }
     });
     for (const chunk of rest) rows.push(...chunk);
+    if (failedPages.length) {
+      const retried = await mapLimit(failedPages, 3, async (pn) => {
+        try {
+          const payload = await this.fetchPage(pn);
+          return (payload && payload.data && payload.data.diff) || [];
+        } catch {
+          return [];
+        }
+      });
+      for (const chunk of retried) rows.push(...chunk);
+    }
     return { total, rows };
   }
 
@@ -179,12 +196,40 @@ class MarketService {
     try {
       const { total, rows } = await this.fetchStockPages();
       const map = new Map();
+      const premarketMap = new Map();
       for (const row of rows) {
         const stock = normalizeStock(row);
-        if (stock && stock.price != null && stock.price > 0) map.set(stock.code, stock);
+        if (!stock) continue;
+        if (stock.price != null && stock.price > 0) {
+          map.set(stock.code, stock);
+        } else if (stock.prevClose != null && stock.prevClose > 0) {
+          premarketMap.set(stock.code, {
+            ...stock,
+            price: stock.prevClose,
+            pct: stock.pct != null ? stock.pct : 0,
+            change: stock.change != null ? stock.change : 0
+          });
+        }
       }
       const stocks = [...map.values()];
-      if (stocks.length < 1000) throw new Error('Only received ' + stocks.length + ' stocks');
+      const minExpected = total > 2000 ? Math.min(3500, Math.floor(total * 0.7)) : 1000;
+      if (stocks.length < minExpected) {
+        // 盘前集合竞价前东方财富 f2 为 "-"，优先回退上一交易日完整缓存；若无缓存再用昨收价兜底。
+        const stale = this.store.readStaleCache('stocks.json');
+        if (stale && Array.isArray(stale.stocks) && stale.stocks.length > 1000) {
+          stale.stale = true;
+          this.memory.snapshot = stale;
+          return stale;
+        }
+        const fallbackStocks = [...premarketMap.values()];
+        if (fallbackStocks.length >= 1000) {
+          const snapshot = { ts: Date.now(), total, stocks: fallbackStocks, premarket: true };
+          this.memory.snapshot = snapshot;
+          this.store.writeCache('stocks.json', snapshot);
+          return snapshot;
+        }
+        throw new Error('Only received ' + stocks.length + ' stocks');
+      }
       const snapshot = { ts: Date.now(), total, stocks };
       this.memory.snapshot = snapshot;
       this.store.writeCache('stocks.json', snapshot);
@@ -301,36 +346,148 @@ class MarketService {
     }
   }
 
+  _tencentSymbol(market, code) {
+    const c = String(code || '').trim();
+    const m = String(market);
+    if (m === '100') {
+      if (c === 'HSI') return 'hkHSI';
+      return null;
+    }
+    if (/^(8|4|92)/.test(c)) return null;
+    if (m === '1' || /^(6|900|000001|000688|000300|000905)/.test(c)) return 'sh' + c;
+    return 'sz' + c;
+  }
+
+  async _fetchKlineTencent(market, code, days) {
+    const sym = this._tencentSymbol(market, code);
+    if (!sym) return [];
+    const url =
+      'https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=' +
+      encodeURIComponent(sym + ',day,,,' + Math.min(640, Math.max(30, Number(days) || 260)) + ',qfq');
+    const payload = await fetchJson(url, {
+      timeout: 12000,
+      retries: 1,
+      headers: { Referer: 'https://gu.qq.com/' }
+    });
+    const node = payload && payload.data && payload.data[sym];
+    const raw = (node && (node.qfqday || node.day)) || [];
+    const bars = [];
+    let prevClose = null;
+    for (const row of raw) {
+      if (!Array.isArray(row) || row.length < 6) continue;
+      const date = String(row[0] || '');
+      const open = Number(row[1]);
+      const close = Number(row[2]);
+      const high = Number(row[3]);
+      const low = Number(row[4]);
+      const volume = Number(row[5]) || 0;
+      if (!date || !Number.isFinite(open) || !Number.isFinite(close) || close <= 0) continue;
+      const change = prevClose && prevClose > 0 ? Number((close - prevClose).toFixed(3)) : 0;
+      const pct = prevClose && prevClose > 0 ? Number((((close - prevClose) / prevClose) * 100).toFixed(2)) : 0;
+      const amplitude = prevClose && prevClose > 0 ? Number((((high - low) / prevClose) * 100).toFixed(2)) : 0;
+      prevClose = close;
+      bars.push({
+        date,
+        open,
+        close,
+        high,
+        low,
+        volume,
+        amount: volume * close * 100,
+        amplitude,
+        pct,
+        change,
+        turnover: 0
+      });
+    }
+    return bars.slice(-days);
+  }
+
+  _readLocalHistoryKline(code, days, isIndex = false) {
+    if (!this.store || !this.store.dir) return [];
+    const file = path.join(this.store.dir, 'history', (isIndex ? 'index_' : '') + String(code) + '.json');
+    try {
+      const payload = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const raw = (payload && payload.bars) || [];
+      return raw.slice(-days).map((b) => ({
+        date: String(b[0]),
+        open: Number(b[1]),
+        close: Number(b[2]),
+        high: Number(b[3]),
+        low: Number(b[4]),
+        volume: Number(b[5]) || 0,
+        amount: Number(b[6]) || 0,
+        amplitude: Number(b[7]) || 0,
+        pct: Number(b[8]) || 0,
+        change: Number(b[9]) || 0,
+        turnover: Number(b[10]) || 0
+      })).filter((b) => b.date && Number.isFinite(b.close) && b.close > 0);
+    } catch {
+      return [];
+    }
+  }
+
   async getKline(market, code, days = 260, options = {}) {
     const key = options.key || 'k_' + market + '_' + code + '_' + days;
     const cached = this.memory.klines.get(key);
     const ttl = options.ttl || 180000;
     if (cached && Date.now() - cached.ts < ttl) return cached.bars;
-    const url =
-      'https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=' + market + '.' + code +
-      '&klt=101&fqt=1&lmt=' + days + '&end=20500101' +
-      '&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61';
-    const payload = await fetchJson(url, { timeout: 15000, retries: 2 });
-    const raw = (payload && payload.data && payload.data.klines) || [];
-    const bars = raw.map((line) => {
-      const [date, open, close, high, low, volume, amount, amplitude, pct, change, turnover] = line.split(',');
-      return {
-        date,
-        open: Number(open),
-        close: Number(close),
-        high: Number(high),
-        low: Number(low),
-        volume: Number(volume),
-        amount: Number(amount),
-        amplitude: Number(amplitude),
-        pct: Number(pct),
-        change: Number(change),
-        turnover: Number(turnover)
-      };
-    });
-    if (!bars.length) throw new Error('No kline for ' + code);
-    this.memory.klines.set(key, { ts: Date.now(), bars });
-    return bars;
+
+    const isIndex = String(key).startsWith('index_') || String(market) === '100';
+    let lastError = null;
+
+    // 1) 主源：东方财富前复权日 K（底层已自动改用 Connection: close 原生 socket）
+    try {
+      const url =
+        'https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=' + market + '.' + code +
+        '&klt=101&fqt=1&lmt=' + days + '&end=20500101' +
+        '&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61';
+      const payload = await fetchJson(url, { timeout: 12000, retries: 1 });
+      const raw = (payload && payload.data && payload.data.klines) || [];
+      const bars = raw.map((line) => {
+        const [date, open, close, high, low, volume, amount, amplitude, pct, change, turnover] = line.split(',');
+        return {
+          date,
+          open: Number(open),
+          close: Number(close),
+          high: Number(high),
+          low: Number(low),
+          volume: Number(volume),
+          amount: Number(amount),
+          amplitude: Number(amplitude),
+          pct: Number(pct),
+          change: Number(change),
+          turnover: Number(turnover)
+        };
+      }).filter((b) => b.date && Number.isFinite(b.close) && b.close > 0);
+      if (bars.length) {
+        this.memory.klines.set(key, { ts: Date.now(), bars });
+        return bars;
+      }
+    } catch (error) {
+      lastError = error;
+    }
+
+    // 2) 备源：腾讯财经前复权日 K
+    try {
+      const tencentBars = await this._fetchKlineTencent(market, code, days);
+      if (tencentBars.length) {
+        this.memory.klines.set(key, { ts: Date.now(), bars: tencentBars });
+        return tencentBars;
+      }
+    } catch (error) {
+      lastError = error;
+    }
+
+    // 3) 离线/限流兜底：内存旧缓存或本地 800 股历史库
+    if (cached && cached.bars && cached.bars.length) return cached.bars;
+    const localBars = this._readLocalHistoryKline(code, days, isIndex);
+    if (localBars.length) {
+      this.memory.klines.set(key, { ts: Date.now(), bars: localBars });
+      return localBars;
+    }
+
+    throw lastError || new Error('No kline for ' + code);
   }
 
   async search(query, limit = 8) {
